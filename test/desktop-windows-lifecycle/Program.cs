@@ -1,0 +1,160 @@
+using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Text.Json;
+using OpenChatX.Desktop;
+
+// The fixture also acts as the two bundled child processes. It never uses the
+// network beyond loopback or accesses the real credential store.
+if (args.Length > 0)
+{
+    if (args[0] == "profiles")
+    {
+        var index = Array.IndexOf(args, "--profile-dir");
+        if (index >= 0 && File.Exists(Path.Combine(args[index + 1], "openchatx.yaml")))
+            Console.WriteLine("openchatx\tfixture");
+        return;
+    }
+    var isTunnel = args[0] == "run";
+    var port = int.Parse(Environment.GetEnvironmentVariable(
+        isTunnel ? "OPENCHATX_TEST_TUNNEL_PORT" : "OPENCHATX_TEST_BACKEND_PORT")!);
+    var listener = new TcpListener(IPAddress.Loopback, port);
+    listener.Start();
+    Console.WriteLine($"Fixture {(isTunnel ? "tunnel" : "backend")} listening on {port} pid={Environment.ProcessId}");
+    var body = isTunnel
+        ? $"{{\"pid\":{Environment.ProcessId},\"live\":true,\"components\":{{\"control-plane\":{{\"status\":\"degraded\"}}}}}}"
+        : $"{{\"pid\":{Environment.ProcessId}}}";
+    var response = Encoding.UTF8.GetBytes($"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {Encoding.UTF8.GetByteCount(body)}\r\nConnection: close\r\n\r\n{body}");
+    while (true)
+    {
+        using var client = listener.AcceptTcpClient();
+        client.ReceiveTimeout = 1000;
+        client.SendTimeout = 1000;
+        try
+        {
+            using var stream = client.GetStream();
+            using var reader = new StreamReader(stream, leaveOpen: true);
+            while (!string.IsNullOrEmpty(reader.ReadLine())) { }
+            stream.Write(response);
+        }
+        catch (IOException) { }
+    }
+}
+
+var root = Path.Combine(Path.GetTempPath(), "openchatx-lifecycle-" + Guid.NewGuid().ToString("N"));
+var runtime = Path.Combine(root, "runtime");
+var appData = Path.Combine(root, "data");
+var bin = Path.Combine(runtime, "bin");
+Directory.CreateDirectory(bin);
+Directory.CreateDirectory(Path.Combine(runtime, "defaults", "toolboxes"));
+Directory.CreateDirectory(Path.Combine(runtime, ".openchatx"));
+Directory.CreateDirectory(Path.Combine(appData, "config"));
+Directory.CreateDirectory(Path.Combine(appData, "tunnel-profiles"));
+File.WriteAllText(Path.Combine(runtime, "defaults", "mcp-servers.json"), "{}");
+File.WriteAllText(Path.Combine(runtime, "defaults", "subagents.json"), "{}");
+File.WriteAllText(Path.Combine(appData, "tunnel-profiles", "openchatx.yaml"), "fixture");
+var backendReservation = new TcpListener(IPAddress.Loopback, 0);
+var tunnelReservation = new TcpListener(IPAddress.Loopback, 0);
+backendReservation.Start();
+tunnelReservation.Start();
+var backendPort = ((IPEndPoint)backendReservation.LocalEndpoint).Port;
+var tunnelPort = ((IPEndPoint)tunnelReservation.LocalEndpoint).Port;
+backendReservation.Stop();
+tunnelReservation.Stop();
+Environment.SetEnvironmentVariable("OPENCHATX_TEST_BACKEND_PORT", backendPort.ToString());
+Environment.SetEnvironmentVariable("OPENCHATX_TEST_TUNNEL_PORT", tunnelPort.ToString());
+File.WriteAllText(Path.Combine(appData, "config", "openchatx.toml"),
+    $"port = {backendPort}\n[tunnel]\nprofile = \"openchatx\"\nhealth_port = {tunnelPort}\n");
+
+foreach (var file in Directory.EnumerateFiles(AppContext.BaseDirectory))
+    File.Copy(file, Path.Combine(bin, Path.GetFileName(file)));
+var fixture = Path.Combine(bin, "OpenChatX.Windows.LifecycleTests.exe");
+File.Copy(fixture, Path.Combine(bin, "node.exe"));
+File.Copy(fixture, Path.Combine(bin, "tunnel-client.exe"));
+
+RuntimeSupervisor CreateSupervisor() => new(runtime, appData, _ => "fixture-only",
+    (_, _) => throw new InvalidOperationException("The test must not write credentials."));
+var supervisor = CreateSupervisor();
+using var http = new HttpClient { Timeout = TimeSpan.FromMilliseconds(500) };
+async Task<int?> ReadPid(int port)
+{
+    try
+    {
+        using var response = await http.GetAsync($"http://127.0.0.1:{port}/healthz");
+        using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        return json.RootElement.GetProperty("pid").GetInt32();
+    }
+    catch (HttpRequestException) { return null; }
+    catch (TaskCanceledException) { return null; }
+}
+async Task<int> WaitForPid(int port)
+{
+    for (var i = 0; i < 80; i++)
+    {
+        var pid = await ReadPid(port);
+        if (pid.HasValue) return pid.Value;
+        await Task.Delay(100);
+    }
+    throw new Exception($"Fixture on port {port} did not start.");
+}
+static void Check(bool condition, string message)
+{
+    if (!condition) throw new Exception(message);
+}
+try
+{
+    await supervisor.StartAsync();
+    var backend = await WaitForPid(backendPort);
+    var tunnel = await WaitForPid(tunnelPort);
+    var snapshot = await supervisor.SnapshotAsync();
+    Check(snapshot.Backend && snapshot.TunnelProfile && snapshot.TunnelOwned && !snapshot.Tunnel,
+        "Owned disconnected tunnel must remain restartable.");
+
+    // A different supervisor must not stop processes it does not own.
+    var other = CreateSupervisor();
+    try
+    {
+        await other.RestartTunnelAsync();
+        throw new Exception("Unowned tunnel restart was accepted.");
+    }
+    catch (InvalidOperationException error) when (error.Message == "No running tunnel owned by OpenChatX.") { }
+    Check(await ReadPid(tunnelPort) == tunnel, "Unowned tunnel was changed.");
+
+    using var original = Process.GetProcessById(tunnel);
+    _ = original.Handle;
+    await supervisor.RestartTunnelAsync();
+    var replacement = await WaitForPid(tunnelPort);
+    Check(replacement != tunnel && original.HasExited, "Old tunnel must exit before replacement.");
+    Check(await ReadPid(backendPort) == backend, "Backend was restarted.");
+    Console.WriteLine("PASS: owned degraded tunnel restarted; backend PID unchanged; foreign supervisor refused.");
+
+    var restart = supervisor.RestartTunnelAsync();
+    var stop = supervisor.StopAsync();
+    await Task.WhenAll(restart, stop);
+    await supervisor.MaintainRuntimeAsync();
+    Check(await ReadPid(backendPort) is null && await ReadPid(tunnelPort) is null,
+        "Maintenance revived a deliberately stopped runtime.");
+    Console.WriteLine("PASS: restart and stop serialize; maintenance respects manual stop.");
+
+    await supervisor.StartAsync();
+    var restartedBackend = await WaitForPid(backendPort);
+    var restartedTunnel = await WaitForPid(tunnelPort);
+    await supervisor.RestartAsync();
+    Check(await WaitForPid(backendPort) != restartedBackend &&
+          await WaitForPid(tunnelPort) != restartedTunnel,
+        "Explicit full runtime restart must still replace both children.");
+    Console.WriteLine("PASS: explicit start and full runtime restart still work.");
+}
+catch
+{
+    Console.Error.WriteLine($"Fixture ports: backend={backendPort}, tunnel={tunnelPort}");
+    foreach (var file in Directory.EnumerateFiles(supervisor.LogsDirectory, "*.log"))
+        Console.Error.WriteLine(File.ReadAllText(file));
+    throw;
+}
+finally
+{
+    await supervisor.StopAsync();
+    Directory.Delete(root, recursive: true);
+}

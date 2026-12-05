@@ -4,6 +4,8 @@ dist/
 dist-desktop/
 desktop/windows/bin/
 desktop/windows/obj/
+test/desktop-windows-lifecycle/bin/
+test/desktop-windows-lifecycle/obj/
 mcp-servers.json
 subagents.json
 toolboxes/**/*.openchatx.mjs

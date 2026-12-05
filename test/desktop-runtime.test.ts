@@ -129,6 +129,39 @@ test("Windows desktop packaging cross-builds x64 and arm64 with bundled Node and
   assert.doesNotMatch(installer, /UninstallDelete/u)
 })
 
+test("desktop tunnel restart is scoped to the owned tunnel and shares lifecycle synchronization", async () => {
+  const windows = await readFile(join(root, "desktop/windows/Program.cs"), "utf8")
+  const windowsRestart = windows.slice(
+    windows.indexOf("public async Task RestartTunnelAsync()"),
+    windows.indexOf("public async Task SetupTunnelAsync(")
+  )
+  assert.match(windowsRestart, /_maintenanceGate\.WaitAsync\(\)/u)
+  assert.match(windowsRestart, /!_tunnelOwned/u)
+  assert.match(
+    windowsRestart,
+    /StopProcess\(ref _tunnelProcess, ref _tunnelOwned, requireExit: true\)/u
+  )
+  assert.match(windowsRestart, /StartTunnel\(\)/u)
+  assert.doesNotMatch(windowsRestart, /StopCore\(|StartBackend\(|_backendProcess/u)
+  assert.match(windows, /if \(_runtimeRequested\) await MaintainRuntimeCoreAsync\(\)/u)
+
+  const mac = await readFile(join(root, "desktop/macos/OpenChatXApp.swift"), "utf8")
+  const macRestart = mac.slice(
+    mac.indexOf("func restartTunnel(completion:"),
+    mac.indexOf("func setupTunnel(")
+  )
+  assert.match(macRestart, /maintenanceLock\.lock\(\)/u)
+  assert.match(macRestart, /guard self\.tunnelOwned/u)
+  assert.match(macRestart, /requireExit: true/u)
+  assert.match(macRestart, /try self\.startTunnel\(\)/u)
+  assert.doesNotMatch(macRestart, /stopCore\(|startBackend\(|backendProcess/u)
+  assert.match(mac, /if runtimeRequested \{ maintainRuntimeCore\(\) \}/u)
+  assert.doesNotMatch(mac, /self\.(?:backend|tunnel)Process = nil/u)
+  assert.match(mac, /return \.terminateLater/u)
+  assert.match(mac, /reply\(toApplicationShouldTerminate: true\)/u)
+  assert.doesNotMatch(mac, /lifecycleQueue\.sync/u)
+})
+
 test("desktop distributable defaults do not copy repository MCP or provider config", async () => {
   const source = await readFile(join(root, "scripts/desktop-macos.ts"), "utf8")
   assert.match(source, /desktop\/runtime-defaults\/mcp-servers\.json/u)

@@ -11,6 +11,7 @@ final class RuntimeSupervisor: NSObject {
         let backend: Bool
         let tunnel: Bool
         let tunnelProfile: Bool
+        let tunnelOwned: Bool
     }
 
     struct DesktopPreferences {
@@ -23,6 +24,8 @@ final class RuntimeSupervisor: NSObject {
     private var backendProcess: Process?
     private var tunnelProcess: Process?
     private let maintenanceLock = NSLock()
+    private let lifecycleQueue = DispatchQueue(label: "openchatx.desktop.lifecycle", qos: .userInitiated)
+    private var runtimeRequested = true
     private(set) var backendOwned = false
     private(set) var tunnelOwned = false
 
@@ -85,8 +88,11 @@ final class RuntimeSupervisor: NSObject {
     }
 
     func start() {
-        DispatchQueue.global(qos: .userInitiated).async {
-            self.maintainRuntime()
+        lifecycleQueue.async {
+            self.maintenanceLock.lock()
+            self.runtimeRequested = true
+            self.maintainRuntimeCore()
+            self.maintenanceLock.unlock()
             self.publishSnapshot()
         }
     }
@@ -94,7 +100,10 @@ final class RuntimeSupervisor: NSObject {
     func maintainRuntime() {
         guard maintenanceLock.try() else { return }
         defer { maintenanceLock.unlock() }
+        if runtimeRequested { maintainRuntimeCore() }
+    }
 
+    private func maintainRuntimeCore() {
         do {
             try prepareState()
             if !isHealthy(backendHealthURL), backendProcess?.isRunning != true {
@@ -109,16 +118,66 @@ final class RuntimeSupervisor: NSObject {
         }
     }
 
-    func stop() {
+    func requestStop(completion: (() -> Void)? = nil) {
+        lifecycleQueue.async {
+            self.stopRequestedRuntime()
+            self.publishSnapshot()
+            if let completion {
+                DispatchQueue.main.async { completion() }
+            }
+        }
+    }
+
+    private func stopRequestedRuntime() {
+        maintenanceLock.lock()
+        defer { maintenanceLock.unlock() }
+        runtimeRequested = false
+        stopCore()
+    }
+
+    private func stopCore() {
         terminate(&tunnelProcess, owned: &tunnelOwned)
         terminate(&backendProcess, owned: &backendOwned)
-        publishSnapshot()
     }
 
     func restart() {
-        stop()
-        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.4) {
-            self.start()
+        lifecycleQueue.async {
+            self.maintenanceLock.lock()
+            self.runtimeRequested = true
+            self.stopCore()
+            Thread.sleep(forTimeInterval: 0.4)
+            self.maintainRuntimeCore()
+            self.maintenanceLock.unlock()
+            self.publishSnapshot()
+        }
+    }
+
+    func restartTunnel(completion: @escaping (Error?) -> Void) {
+        lifecycleQueue.async {
+            self.maintenanceLock.lock()
+            let error: Error?
+            do {
+                guard self.runtimeRequested, self.isHealthy(self.backendHealthURL), self.hasTunnelProfile() else {
+                    throw DesktopError.message("The runtime and tunnel profile must be available.")
+                }
+                guard self.tunnelOwned, self.tunnelProcess?.isRunning == true else {
+                    throw DesktopError.message("No running tunnel owned by OpenChatX.")
+                }
+                self.appendDesktopLog("Restarting owned tunnel; keeping local runtime running.")
+                guard self.terminate(&self.tunnelProcess, owned: &self.tunnelOwned, requireExit: true) else {
+                    throw DesktopError.message("Tunnel process did not exit.")
+                }
+                guard !self.isHealthy(self.tunnelHealthURL) else {
+                    throw DesktopError.message("Another tunnel is already running.")
+                }
+                try self.startTunnel()
+                error = nil
+            } catch let failure {
+                error = failure
+            }
+            self.maintenanceLock.unlock()
+            self.publishSnapshot()
+            DispatchQueue.main.async { completion(error) }
         }
     }
 
@@ -126,7 +185,9 @@ final class RuntimeSupervisor: NSObject {
         let trimmed = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
-        DispatchQueue.global(qos: .userInitiated).async {
+        lifecycleQueue.async {
+            self.maintenanceLock.lock()
+            defer { self.maintenanceLock.unlock() }
             do {
                 try KeychainStore.save(apiKey: trimmed)
                 if !self.hasTunnelProfile() {
@@ -153,7 +214,7 @@ final class RuntimeSupervisor: NSObject {
                         throw DesktopError.message("tunnel-client init exited with code \(result)")
                     }
                 }
-                if !self.isTunnelHealthy() {
+                if self.runtimeRequested, !self.isTunnelHealthy() {
                     try self.startTunnel()
                 }
             } catch {
@@ -186,12 +247,19 @@ final class RuntimeSupervisor: NSObject {
             let snapshot = Snapshot(
                 backend: self.isHealthy(self.backendHealthURL),
                 tunnel: self.isTunnelHealthy(),
-                tunnelProfile: self.hasTunnelProfile()
+                tunnelProfile: self.hasTunnelProfile(),
+                tunnelOwned: self.ownsRunningTunnel()
             )
             DispatchQueue.main.async {
                 self.onSnapshot?(snapshot)
             }
         }
+    }
+
+    private func ownsRunningTunnel() -> Bool {
+        guard maintenanceLock.try() else { return false }
+        defer { maintenanceLock.unlock() }
+        return tunnelOwned && tunnelProcess?.isRunning == true
     }
 
     func fetchDesktopPreferences(completion: @escaping (DesktopPreferences?) -> Void) {
@@ -258,10 +326,9 @@ final class RuntimeSupervisor: NSObject {
         process.standardOutput = log
         process.standardError = log
         process.terminationHandler = { [weak self] _ in
-            guard let self else { return }
-            self.backendOwned = false
-            self.backendProcess = nil
-            self.publishSnapshot()
+            // The supervisor owns process references under maintenanceLock.
+            // A delayed callback from an old child must not clear a replacement.
+            self?.publishSnapshot()
         }
         try process.run()
         backendProcess = process
@@ -286,10 +353,7 @@ final class RuntimeSupervisor: NSObject {
         process.standardOutput = log
         process.standardError = log
         process.terminationHandler = { [weak self] _ in
-            guard let self else { return }
-            self.tunnelOwned = false
-            self.tunnelProcess = nil
-            self.publishSnapshot()
+            self?.publishSnapshot()
         }
         try process.run()
         tunnelProcess = process
@@ -529,11 +593,12 @@ final class RuntimeSupervisor: NSObject {
         return false
     }
 
-    private func terminate(_ process: inout Process?, owned: inout Bool) {
+    @discardableResult
+    private func terminate(_ process: inout Process?, owned: inout Bool, requireExit: Bool = false) -> Bool {
         guard owned, let value = process, value.isRunning else {
             process = nil
             owned = false
-            return
+            return true
         }
         value.terminate()
         let deadline = Date().addingTimeInterval(3)
@@ -542,9 +607,17 @@ final class RuntimeSupervisor: NSObject {
         }
         if value.isRunning {
             kill(value.processIdentifier, SIGKILL)
+            if requireExit {
+                let killDeadline = Date().addingTimeInterval(3)
+                while value.isRunning && Date() < killDeadline {
+                    Thread.sleep(forTimeInterval: 0.05)
+                }
+                guard !value.isRunning else { return false }
+            }
         }
         process = nil
         owned = false
+        return true
     }
 
     private func openLog(_ name: String) throws -> FileHandle {
@@ -740,6 +813,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     private var moreToolbarItem: NSMenuToolbarItem?
     private var timer: Timer?
     private var lastSnapshot: RuntimeSupervisor.Snapshot?
+    private var tunnelRestartInProgress = false
+    private var terminationPending = false
     private var statusItem: NSStatusItem?
     private var desktopPreferencesLoaded = false
     private var closeToTray = true
@@ -763,9 +838,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         }
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !terminationPending else { return .terminateLater }
+        terminationPending = true
+        timer?.invalidate()
+        supervisor.requestStop {
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         timer?.invalidate()
-        supervisor.stop()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -1120,14 +1204,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     }
 
     @objc private func toggleRuntime() {
+        guard !terminationPending else { return }
         if lastSnapshot?.backend == true {
-            supervisor.stop()
+            supervisor.requestStop()
         } else {
             supervisor.start()
         }
     }
 
-    @objc private func restartRuntime() { supervisor.restart() }
+    @objc private func restartRuntime() {
+        guard !terminationPending else { return }
+        supervisor.restart()
+    }
+
+    @objc private func restartTunnel() {
+        guard !terminationPending, !tunnelRestartInProgress else { return }
+        let alert = NSAlert()
+        alert.messageText = "Restart Tunnel"
+        alert.informativeText = "Restart only the tunnel? In-flight remote requests may be interrupted."
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "Restart Tunnel")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn, !terminationPending else { return }
+        tunnelRestartInProgress = true
+        moreToolbarItem?.menu = makeMoreMenu()
+        supervisor.restartTunnel { [weak self] error in
+            guard let self else { return }
+            self.tunnelRestartInProgress = false
+            self.moreToolbarItem?.menu = self.makeMoreMenu()
+            if let error {
+                let failure = NSAlert(error: error)
+                failure.runModal()
+            }
+        }
+    }
 
     @objc private func openLogs() {
         NSWorkspace.shared.open(supervisor.logsDirectory)
@@ -1135,6 +1245,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
 
     private func makeMoreMenu() -> NSMenu {
         let menu = NSMenu(title: "")
+        menu.autoenablesItems = false
 
         let restart = NSMenuItem(
             title: "Restart Runtime",
@@ -1156,6 +1267,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         tunnel.isEnabled = lastSnapshot?.tunnel != true
         menu.addItem(tunnel)
 
+        let restartTunnelItem = NSMenuItem(
+            title: "Restart Tunnel",
+            action: #selector(restartTunnel),
+            keyEquivalent: ""
+        )
+        restartTunnelItem.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: nil)
+        restartTunnelItem.target = self
+        restartTunnelItem.isEnabled = !tunnelRestartInProgress && lastSnapshot?.backend == true &&
+            lastSnapshot?.tunnelProfile == true && lastSnapshot?.tunnelOwned == true
+        menu.addItem(restartTunnelItem)
+
         menu.addItem(.separator())
 
         let logs = NSMenuItem(title: "Open Logs", action: #selector(openLogs), keyEquivalent: "")
@@ -1170,6 +1292,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     }
 
     @objc private func setupTunnel() {
+        guard !terminationPending else { return }
         let hasProfile = lastSnapshot?.tunnelProfile ?? false
         let alert = NSAlert()
         alert.messageText = "Connect OpenAI Secure MCP Tunnel"
