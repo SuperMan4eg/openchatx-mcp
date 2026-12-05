@@ -1,4 +1,4 @@
-import type { Messages } from "../types"
+import type { Messages } from "../types.js"
 
 export const zhTW: Messages = {
   "language.english": "English",
@@ -249,6 +249,22 @@ export const zhTW: Messages = {
   "status.toolsSkills": "{tools} 個工具、{skills} 個 Skills",
   "status.modelProfiles": "{count} 個已啟用模型 Profile",
   "status.profileOpenchatx": "設定檔 openchatx",
+  "status.tunnel.connected": "已連線至控制平面",
+  "status.tunnel.mcpUnobserved": "尚未觀測 MCP 探測",
+  "status.tunnel.mcpDegraded": "觀測到 MCP 異常",
+  "status.tunnel.deliveryDegraded": "觀測到回應傳送異常",
+  "status.tunnel.queueBackpressured": "本機指令佇列壅塞",
+  "status.tunnel.endpointHttp": "通道健康 API 回傳 HTTP {status}",
+  "status.tunnel.invalidHealth": "通道健康回應不存在或無效",
+  "status.tunnel.notLive": "通道用戶端未執行",
+  "status.tunnel.unobserved": "尚未觀測到控制平面連線",
+  "status.tunnel.controlHttp": "控制平面 HTTP {status}",
+  "status.tunnel.pollTimeout": "控制平面輪詢逾時",
+  "status.tunnel.networkError": "控制平面網路錯誤",
+  "status.tunnel.notConnected": "未連線至控制平面",
+  "status.tunnel.retryPending": "等待重試",
+  "status.tunnel.endpointUnreachable": "無法連線至通道健康 API",
+  "status.tunnel.endpointTimeout": "通道健康 API 逾時",
   "status.configuredUnavailable": "已設定，但目前無法使用",
   "status.health.healthy": "正常",
   "status.health.starting": "啟動中",

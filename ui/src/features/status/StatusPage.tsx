@@ -6,6 +6,7 @@ import { Card, CardContent, CardHeader } from "../../components/ui/card"
 import { useI18n } from "../../i18n"
 import { fetchPlatformOverview } from "../../lib/api"
 import { dismissAttentionItem, visibleAttentionItems } from "../../lib/attention-dismissals"
+import { localizeTunnelDetail } from "../../lib/tunnel-health-detail"
 import type { PlatformOverview } from "../../types"
 import { CapabilityHealthPanel } from "../dashboard/CapabilityHealthPanel"
 
@@ -108,7 +109,9 @@ export function StatusPage({
                             : t("mcp.loginPrompt")
                           : item.detail === "Configured but unavailable"
                             ? t("status.configuredUnavailable")
-                            : item.detail}
+                            : item.source === "health" && item.id === "tunnel"
+                              ? localizeTunnelDetail(item.detail, t)
+                              : item.detail}
                       </div>
                       {item.action === "authenticate_mcp" && item.id.startsWith("mcp:") && (
                         <Button
