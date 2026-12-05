@@ -143,7 +143,13 @@ test("desktop tunnel restart is scoped to the owned tunnel and shares lifecycle 
   )
   assert.match(windowsRestart, /StartTunnel\(\)/u)
   assert.doesNotMatch(windowsRestart, /StopCore\(|StartBackend\(|_backendProcess/u)
-  assert.match(windows, /if \(_runtimeRequested\) await MaintainRuntimeCoreAsync\(\)/u)
+  assert.match(
+    windows,
+    /if \(_runtimeRequested && !_shutdown\.IsCancellationRequested\) await MaintainRuntimeCoreAsync\(\)/u
+  )
+  assert.match(windows, /_shutdown\.Cancel\(\);\s*await StopAsync\(\)/u)
+  assert.match(windows, /CreateLinkedTokenSource\(_shutdown\.Token\)/u)
+  assert.match(windows, /!_supervisor\.TunnelRestartPending/u)
 
   const mac = await readFile(join(root, "desktop/macos/OpenChatXApp.swift"), "utf8")
   const macRestart = mac.slice(
@@ -155,7 +161,11 @@ test("desktop tunnel restart is scoped to the owned tunnel and shares lifecycle 
   assert.match(macRestart, /requireExit: true/u)
   assert.match(macRestart, /try self\.startTunnel\(\)/u)
   assert.doesNotMatch(macRestart, /stopCore\(|startBackend\(|backendProcess/u)
-  assert.match(mac, /if runtimeRequested \{ maintainRuntimeCore\(\) \}/u)
+  assert.match(mac, /if runtimeRequested, !isShuttingDown \{ maintainRuntimeCore\(\) \}/u)
+  assert.match(mac, /shutdownRequested = true[\s\S]*?requestStop\(completion: completion\)/u)
+  assert.match(mac, /waitForLifecycleProcess\(process, timeout: 3\)/u)
+  assert.match(mac, /waitForLifecycleProcess\(process, timeout: 30\)/u)
+  assert.match(mac, /!supervisor\.tunnelRestartPending/u)
   assert.doesNotMatch(mac, /self\.(?:backend|tunnel)Process = nil/u)
   assert.match(mac, /return \.terminateLater/u)
   assert.match(mac, /reply\(toApplicationShouldTerminate: true\)/u)

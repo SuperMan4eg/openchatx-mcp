@@ -16,7 +16,21 @@ if (args.Length > 0)
             Console.WriteLine("openchatx\tfixture");
         return;
     }
+    if (args[0] == "init")
+    {
+        File.WriteAllText(Environment.GetEnvironmentVariable("OPENCHATX_TEST_INIT_MARKER")!,
+            Environment.ProcessId.ToString());
+        Thread.Sleep(Timeout.Infinite);
+        return;
+    }
     var isTunnel = args[0] == "run";
+    var startupMarker = Environment.GetEnvironmentVariable("OPENCHATX_TEST_STARTUP_MARKER");
+    if (!isTunnel && !string.IsNullOrEmpty(startupMarker))
+    {
+        File.WriteAllText(startupMarker, Environment.ProcessId.ToString());
+        Thread.Sleep(Timeout.Infinite);
+        return;
+    }
     var port = int.Parse(Environment.GetEnvironmentVariable(
         isTunnel ? "OPENCHATX_TEST_TUNNEL_PORT" : "OPENCHATX_TEST_BACKEND_PORT")!);
     var listener = new TcpListener(IPAddress.Loopback, port);
@@ -124,6 +138,9 @@ try
     using var original = Process.GetProcessById(tunnel);
     _ = original.Handle;
     await supervisor.RestartTunnelAsync();
+    Check(supervisor.TunnelRestartPending, "Requested restart must suppress transient disconnect.");
+    supervisor.ClearTunnelRestart();
+    Check(!supervisor.TunnelRestartPending, "Successful reconnect must clear suppression.");
     var replacement = await WaitForPid(tunnelPort);
     Check(replacement != tunnel && original.HasExited, "Old tunnel must exit before replacement.");
     Check(await ReadPid(backendPort) == backend, "Backend was restarted.");
@@ -145,6 +162,57 @@ try
           await WaitForPid(tunnelPort) != restartedTunnel,
         "Explicit full runtime restart must still replace both children.");
     Console.WriteLine("PASS: explicit start and full runtime restart still work.");
+
+    await supervisor.StopAsync();
+    File.Delete(Path.Combine(appData, "tunnel-profiles", "openchatx.yaml"));
+    var marker = Path.Combine(root, "init-pid.txt");
+    Environment.SetEnvironmentVariable("OPENCHATX_TEST_INIT_MARKER", marker);
+    var closing = new RuntimeSupervisor(runtime, appData, _ => "fixture-only", (_, _) => { });
+    try
+    {
+        var setup = closing.SetupTunnelAsync("fixture-id", "fixture-key");
+        for (var i = 0; i < 80 && !File.Exists(marker); i++) await Task.Delay(100);
+        Check(File.Exists(marker), "Init fixture did not start.");
+        using var init = Process.GetProcessById(int.Parse(File.ReadAllText(marker)));
+        _ = init.Handle;
+        var elapsed = Stopwatch.StartNew();
+        await closing.ShutdownAsync().WaitAsync(TimeSpan.FromSeconds(8));
+        try
+        {
+            await setup;
+            throw new Exception("Hung setup was not canceled.");
+        }
+        catch (OperationCanceledException) { }
+        Check(init.HasExited, "Canceled init child survived.");
+        await closing.StartAsync();
+        Check(await ReadPid(backendPort) is null && await ReadPid(tunnelPort) is null,
+            "Shutdown allowed an explicit queued start.");
+        Console.WriteLine($"PASS: hung init canceled and child exited; shutdown took {elapsed.ElapsedMilliseconds} ms.");
+    }
+    finally { await closing.ShutdownAsync(); }
+
+    var startupMarker = Path.Combine(root, "startup-pid.txt");
+    Environment.SetEnvironmentVariable("OPENCHATX_TEST_STARTUP_MARKER", startupMarker);
+    var starting = CreateSupervisor();
+    try
+    {
+        var start = starting.StartAsync();
+        for (var i = 0; i < 80 && !File.Exists(startupMarker); i++) await Task.Delay(100);
+        Check(File.Exists(startupMarker), "Backend fixture did not start.");
+        using var child = Process.GetProcessById(int.Parse(File.ReadAllText(startupMarker)));
+        _ = child.Handle;
+        var elapsed = Stopwatch.StartNew();
+        await starting.ShutdownAsync().WaitAsync(TimeSpan.FromSeconds(8));
+        await start;
+        Check(child.HasExited, "Backend child survived shutdown.");
+        Check(await ReadPid(tunnelPort) is null, "Tunnel started after shutdown.");
+        Console.WriteLine($"PASS: shutdown interrupts startup health wait; elapsed {elapsed.ElapsedMilliseconds} ms.");
+    }
+    finally
+    {
+        await starting.ShutdownAsync();
+        Environment.SetEnvironmentVariable("OPENCHATX_TEST_STARTUP_MARKER", null);
+    }
 }
 catch
 {
