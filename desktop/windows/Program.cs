@@ -387,19 +387,29 @@ internal sealed class MainForm : Form
         await RefreshSnapshotAsync();
     }
 
+    private bool _refreshInProgress;
+
     private async Task RefreshSnapshotAsync()
     {
-        if (_shutdownInProgress) return;
-        await _supervisor.MaintainRuntimeAsync();
-        if (!_shutdownInProgress) await UpdateSnapshotAsync();
+        if (_shutdownInProgress || _refreshInProgress) return;
+        _refreshInProgress = true;
+        try
+        {
+            var sample = await _supervisor.MaintainAndSnapshotAsync();
+            if (!_shutdownInProgress) await UpdateSnapshotAsync(sample);
+        }
+        finally
+        {
+            _refreshInProgress = false;
+        }
     }
 
     private bool _pendingRestartDisconnect;
 
-    private async Task UpdateSnapshotAsync()
+    private async Task UpdateSnapshotAsync(RuntimeSnapshot? sample = null)
     {
         var previous = _snapshot;
-        _snapshot = await _supervisor.SnapshotAsync();
+        _snapshot = sample ?? await _supervisor.SnapshotAsync();
         if (_shutdownInProgress) return;
         RenderSnapshot();
         await ApplyDesktopPreferencesAsync();
@@ -653,6 +663,10 @@ internal sealed class RuntimeSupervisor
     private bool _backendOwned;
     private bool _tunnelOwned;
     private readonly SemaphoreSlim _maintenanceGate = new(1, 1);
+    private readonly SemaphoreSlim _profileProbeGate = new(1, 1);
+    private string? _cachedProfileName;
+    private bool _cachedProfilePresent;
+    private long _profileCacheUntil;
     private readonly TunnelRecoveryPolicy _tunnelRecovery;
     private readonly CancellationTokenSource _shutdown = new();
     private long _tunnelRestartUntil;
@@ -865,18 +879,34 @@ internal sealed class RuntimeSupervisor
         }
     }
 
-    private async Task MaintainRuntimeCoreAsync()
+    public async Task<RuntimeSnapshot?> MaintainAndSnapshotAsync()
+    {
+        if (!await _maintenanceGate.WaitAsync(0)) return null;
+        try
+        {
+            return _runtimeRequested && !_shutdown.IsCancellationRequested
+                ? await MaintainRuntimeCoreAsync(captureSnapshot: true) : null;
+        }
+        finally
+        {
+            _maintenanceGate.Release();
+        }
+    }
+
+    private async Task<RuntimeSnapshot?> MaintainRuntimeCoreAsync(bool captureSnapshot = false)
     {
         try
         {
             _shutdown.Token.ThrowIfCancellationRequested();
             await PrepareStateAsync();
             _shutdown.Token.ThrowIfCancellationRequested();
-            if (!await IsHealthyAsync(BackendHealth) && (_backendProcess?.HasExited ?? true))
+            var backendHealthy = await IsHealthyAsync(BackendHealth);
+            if (!backendHealthy && (_backendProcess?.HasExited ?? true))
             {
                 LogStartupStage("runtime-process-start");
                 StartBackend();
-                if (await WaitUntilHealthyAsync(BackendHealth, 50))
+                backendHealthy = await WaitUntilHealthyAsync(BackendHealth, 50);
+                if (backendHealthy)
                     LogStartupStage("runtime-healthy");
                 else
                     LogStartupStage("runtime-health-timeout");
@@ -885,15 +915,22 @@ internal sealed class RuntimeSupervisor
             _shutdown.Token.ThrowIfCancellationRequested();
             if (_tunnelOwned && _tunnelProcess is { HasExited: false })
             {
-                await RecoverStalledTunnelAsync();
+                var health = await ReadTunnelHealthAsync();
+                var rechecked = await RecoverStalledTunnelAsync(health);
+                if (captureSnapshot && !rechecked)
+                {
+                    return new RuntimeSnapshot(backendHealthy, IsTunnelHealthy(health),
+                        await HasTunnelProfileAsync(allowCached: true),
+                        _tunnelOwned && _tunnelProcess is { HasExited: false });
+                }
             }
             else
             {
                 _tunnelRecovery.ResetObservation();
-                if (await HasTunnelProfileAsync() &&
+                if ((_tunnelProcess?.HasExited ?? true) &&
+                    DateTimeOffset.UtcNow >= _nextTunnelStartAllowedAt &&
                     !await IsTunnelRunningAsync() &&
-                    (_tunnelProcess?.HasExited ?? true) &&
-                    DateTimeOffset.UtcNow >= _nextTunnelStartAllowedAt)
+                    await HasTunnelProfileAsync())
                 {
                     LogStartupStage("tunnel-process-start");
                     StartTunnel();
@@ -905,6 +942,7 @@ internal sealed class RuntimeSupervisor
         {
             AppendDesktopLog("Runtime maintenance failed: " + error.Message);
         }
+        return null;
     }
 
     public async Task<RuntimeSnapshot> SnapshotAsync()
@@ -912,7 +950,7 @@ internal sealed class RuntimeSupervisor
         return new RuntimeSnapshot(
             await IsHealthyAsync(BackendHealth),
             await IsTunnelHealthyAsync(),
-            await HasTunnelProfileAsync(),
+            await HasTunnelProfileAsync(allowCached: true),
             OwnsRunningTunnel()
         );
     }
@@ -987,17 +1025,19 @@ internal sealed class RuntimeSupervisor
         }
     }
 
-    private async Task RecoverStalledTunnelAsync()
+    // A recheck or restart invalidates the first observation for UI reuse.
+    private async Task<bool> RecoverStalledTunnelAsync(JsonElement? health)
     {
-        if (!_tunnelRecovery.Observe(await ReadTunnelHealthAsync())) return;
+        if (!_tunnelRecovery.Observe(health)) return false;
         // Recheck local prerequisites and idle evidence immediately before taking action.
         if (!await IsHealthyAsync(BackendHealth) || !await HasTunnelProfileAsync() ||
             !_tunnelRecovery.Observe(await ReadTunnelHealthAsync()))
         {
             _tunnelRecovery.ResetObservation();
-            return;
+            return true;
         }
         await RestartTunnelCoreAsync(automatic: true);
+        return true;
     }
 
     private async Task RestartTunnelCoreAsync(bool automatic)
@@ -1064,6 +1104,7 @@ internal sealed class RuntimeSupervisor
                 RuntimeEnvironment(trimmedKey, includeTunnelKey: true)
             );
             if (exitCode != 0) throw new InvalidOperationException($"tunnel-client init exited with code {exitCode}.");
+            await HasTunnelProfileAsync(); // Refresh the display cache after successful setup.
         }
 
         if (_runtimeRequested && !_shutdown.IsCancellationRequested && !await IsTunnelRunningAsync()) StartTunnel();
@@ -1271,7 +1312,30 @@ internal sealed class RuntimeSupervisor
         return process;
     }
 
-    private async Task<bool> HasTunnelProfileAsync()
+    // Cache only presentation queries. Lifecycle decisions always run the official CLI probe.
+    private async Task<bool> HasTunnelProfileAsync(bool allowCached = false)
+    {
+        await _profileProbeGate.WaitAsync();
+        try
+        {
+            if (_shutdown.IsCancellationRequested) return false;
+            var name = TunnelProfile;
+            if (allowCached && _cachedProfileName == name &&
+                Stopwatch.GetTimestamp() < _profileCacheUntil)
+                return _cachedProfilePresent;
+            var present = await ProbeTunnelProfileAsync(name);
+            _cachedProfileName = name;
+            _cachedProfilePresent = present;
+            _profileCacheUntil = Stopwatch.GetTimestamp() + (present ? 10 : 2) * Stopwatch.Frequency;
+            return present;
+        }
+        finally
+        {
+            _profileProbeGate.Release();
+        }
+    }
+
+    private async Task<bool> ProbeTunnelProfileAsync(string name)
     {
         if (_shutdown.IsCancellationRequested || !File.Exists(_tunnelExecutable)) return false;
         try
@@ -1314,7 +1378,7 @@ internal sealed class RuntimeSupervisor
             var output = await outputTask;
             _ = await errorTask;
             return process.ExitCode == 0 &&
-                   output.Split('\n').Any(line => line.Split('\t').FirstOrDefault()?.Trim() == TunnelProfile);
+                   output.Split('\n').Any(line => line.Split('\t').FirstOrDefault()?.Trim() == name);
         }
         catch
         {
@@ -1359,9 +1423,11 @@ internal sealed class RuntimeSupervisor
             live.ValueKind == JsonValueKind.True;
     }
 
-    private async Task<bool> IsTunnelHealthyAsync()
+    private async Task<bool> IsTunnelHealthyAsync() =>
+        IsTunnelHealthy(await ReadTunnelHealthAsync());
+
+    private static bool IsTunnelHealthy(JsonElement? root)
     {
-        var root = await ReadTunnelHealthAsync();
         return root is { } value && value.TryGetProperty("live", out var live) &&
             live.ValueKind == JsonValueKind.True &&
             value.TryGetProperty("components", out var components) &&

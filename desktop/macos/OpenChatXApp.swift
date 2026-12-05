@@ -115,6 +115,11 @@ final class RuntimeSupervisor: NSObject {
     private var backendProcess: Process?
     private var tunnelProcess: Process?
     private let maintenanceLock = NSLock()
+    private let profileProbeLock = NSLock()
+    private var cachedProfileName: String?
+    private var cachedProfilePresent = false
+    private var profileCacheUntil: TimeInterval = 0
+    private let snapshotLock = NSLock()
     private var tunnelRecovery = TunnelRecoveryPolicy()
     private let shutdownLock = NSLock()
     private var shutdownRequested = false
@@ -226,26 +231,42 @@ final class RuntimeSupervisor: NSObject {
     }
 
     func maintainRuntime() {
-        guard maintenanceLock.try() else { return }
-        defer { maintenanceLock.unlock() }
-        if runtimeRequested, !isShuttingDown { maintainRuntimeCore() }
+        guard snapshotLock.try() else { return }
+        defer { snapshotLock.unlock() }
+        guard !isShuttingDown else { return }
+        var sample: Snapshot?
+        if maintenanceLock.try() {
+            if runtimeRequested, !isShuttingDown {
+                sample = maintainRuntimeCore(captureSnapshot: true)
+            }
+            maintenanceLock.unlock()
+        }
+        deliverSnapshot(sample ?? readSnapshot())
     }
 
-    private func maintainRuntimeCore() {
+    @discardableResult
+    private func maintainRuntimeCore(captureSnapshot: Bool = false) -> Snapshot? {
         do {
-            guard !isShuttingDown else { return }
+            guard !isShuttingDown else { return nil }
             try prepareState()
-            guard !isShuttingDown else { return }
-            if !isHealthy(backendHealthURL), backendProcess?.isRunning != true {
+            guard !isShuttingDown else { return nil }
+            var backendHealthy = isHealthy(backendHealthURL)
+            if !backendHealthy, backendProcess?.isRunning != true {
                 try startBackend()
-                _ = waitUntilHealthy(backendHealthURL, attempts: 50)
+                backendHealthy = waitUntilHealthy(backendHealthURL, attempts: 50)
             }
-            guard !isShuttingDown else { return }
+            guard !isShuttingDown else { return nil }
             if tunnelOwned, tunnelProcess?.isRunning == true {
-                try recoverStalledTunnel()
+                let health = readTunnelHealth(tunnelHealthURL)
+                let rechecked = try recoverStalledTunnel(health)
+                if captureSnapshot, !rechecked {
+                    return Snapshot(backend: backendHealthy, tunnel: isTunnelHealthy(health),
+                                    tunnelProfile: hasTunnelProfile(allowCached: true),
+                                    tunnelOwned: tunnelOwned && tunnelProcess?.isRunning == true)
+                }
             } else {
                 tunnelRecovery.resetObservation()
-                if hasTunnelProfile(), !isTunnelHealthy(), tunnelProcess?.isRunning != true {
+                if tunnelProcess?.isRunning != true, !isTunnelHealthy(), hasTunnelProfile() {
                     try startTunnel()
                 }
 
@@ -253,6 +274,7 @@ final class RuntimeSupervisor: NSObject {
         } catch {
             appendDesktopLog("Runtime maintenance failed: \(error.localizedDescription)")
         }
+        return nil
     }
 
     func requestStop(completion: (() -> Void)? = nil) {
@@ -307,14 +329,16 @@ final class RuntimeSupervisor: NSObject {
         }
     }
 
-    private func recoverStalledTunnel() throws {
-        guard tunnelRecovery.observe(readTunnelHealth(tunnelHealthURL)) else { return }
+    // A recheck or restart invalidates the first observation for UI reuse.
+    private func recoverStalledTunnel(_ health: [String: Any]?) throws -> Bool {
+        guard tunnelRecovery.observe(health) else { return false }
         guard isHealthy(backendHealthURL), hasTunnelProfile(),
               tunnelRecovery.observe(readTunnelHealth(tunnelHealthURL)) else {
             tunnelRecovery.resetObservation()
-            return
+            return true
         }
         try restartTunnelCore(automatic: true)
+        return true
     }
 
     private func restartTunnelCore(automatic: Bool) throws {
@@ -373,6 +397,7 @@ final class RuntimeSupervisor: NSObject {
                     guard result == 0 else {
                         throw DesktopError.message("tunnel-client init exited with code \(result)")
                     }
+                    _ = self.hasTunnelProfile() // Refresh the display cache after setup.
                 }
                 if !self.isShuttingDown, self.runtimeRequested, !self.isTunnelHealthy() {
                     try self.startTunnel()
@@ -404,15 +429,26 @@ final class RuntimeSupervisor: NSObject {
 
     func publishSnapshot() {
         DispatchQueue.global(qos: .utility).async {
-            let snapshot = Snapshot(
-                backend: self.isHealthy(self.backendHealthURL),
-                tunnel: self.isTunnelHealthy(),
-                tunnelProfile: self.hasTunnelProfile(),
-                tunnelOwned: self.ownsRunningTunnel()
-            )
-            DispatchQueue.main.async {
-                self.onSnapshot?(snapshot)
-            }
+            guard self.snapshotLock.try() else { return }
+            defer { self.snapshotLock.unlock() }
+            guard !self.isShuttingDown else { return }
+            self.deliverSnapshot(self.readSnapshot())
+        }
+    }
+
+    private func readSnapshot() -> Snapshot {
+        Snapshot(
+            backend: isHealthy(backendHealthURL),
+            tunnel: isTunnelHealthy(),
+            tunnelProfile: hasTunnelProfile(allowCached: true),
+            tunnelOwned: ownsRunningTunnel()
+        )
+    }
+
+    private func deliverSnapshot(_ snapshot: Snapshot) {
+        DispatchQueue.main.async {
+            guard !self.isShuttingDown else { return }
+            self.onSnapshot?(snapshot)
         }
     }
 
@@ -675,7 +711,23 @@ final class RuntimeSupervisor: NSObject {
         return environment
     }
 
-    private func hasTunnelProfile(named name: String = "openchatx") -> Bool {
+    // Cache only presentation queries; lifecycle decisions use the official CLI.
+    private func hasTunnelProfile(named name: String = "openchatx", allowCached: Bool = false) -> Bool {
+        profileProbeLock.lock()
+        defer { profileProbeLock.unlock() }
+        guard !isShuttingDown else { return false }
+        if allowCached, cachedProfileName == name,
+           ProcessInfo.processInfo.systemUptime < profileCacheUntil {
+            return cachedProfilePresent
+        }
+        let present = probeTunnelProfile(named: name)
+        cachedProfileName = name
+        cachedProfilePresent = present
+        profileCacheUntil = ProcessInfo.processInfo.systemUptime + (present ? 10 : 2)
+        return present
+    }
+
+    private func probeTunnelProfile(named name: String) -> Bool {
         guard !isShuttingDown else { return false }
         do {
             let pipe = Pipe()
@@ -722,7 +774,11 @@ final class RuntimeSupervisor: NSObject {
     }
 
     private func isTunnelHealthy(_ url: URL) -> Bool {
-        guard let json = readTunnelHealth(url),
+        isTunnelHealthy(readTunnelHealth(url))
+    }
+
+    private func isTunnelHealthy(_ health: [String: Any]?) -> Bool {
+        guard let json = health,
               json["live"] as? Bool == true,
               let components = json["components"] as? [String: Any],
               let controlPlane = components["control-plane"] as? [String: Any]
@@ -1022,7 +1078,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             guard let self else { return }
             DispatchQueue.global(qos: .utility).async {
                 self.supervisor.maintainRuntime()
-                self.supervisor.publishSnapshot()
             }
         }
     }

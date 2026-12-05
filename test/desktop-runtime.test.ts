@@ -163,7 +163,14 @@ test("desktop tunnel restart is scoped to the owned tunnel and shares lifecycle 
   assert.match(macRestart, /try restartTunnelCore\(automatic: true\)/u)
   assert.match(windowsRestart, /await RestartTunnelCoreAsync\(automatic: true\)/u)
   assert.doesNotMatch(macRestart, /stopCore\(|startBackend\(|backendProcess/u)
-  assert.match(mac, /if runtimeRequested, !isShuttingDown \{ maintainRuntimeCore\(\) \}/u)
+  assert.match(
+    mac,
+    /if runtimeRequested, !isShuttingDown \{\s*sample = maintainRuntimeCore\(captureSnapshot: true\)/u
+  )
+  assert.match(mac, /guard snapshotLock\.try\(\) else \{ return \}/u)
+  assert.match(mac, /hasTunnelProfile\(allowCached: true\)/u)
+  assert.match(windows, /MaintainAndSnapshotAsync\(\)/u)
+  assert.match(windows, /HasTunnelProfileAsync\(allowCached: true\)/u)
   assert.match(mac, /shutdownRequested = true[\s\S]*?requestStop\(completion: completion\)/u)
   assert.match(mac, /waitForLifecycleProcess\(process, timeout: 3\)/u)
   assert.match(mac, /waitForLifecycleProcess\(process, timeout: 30\)/u)
