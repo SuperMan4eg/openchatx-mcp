@@ -1,5 +1,6 @@
 import AppKit
 import CoreFoundation
+import Darwin
 import Foundation
 import Security
 import WebKit
@@ -103,6 +104,8 @@ final class RuntimeSupervisor: NSObject {
         let tunnel: Bool
         let tunnelProfile: Bool
         let tunnelOwned: Bool
+        let epoch: UInt64
+        let runtimeRequested: Bool
     }
 
     struct DesktopPreferences {
@@ -119,34 +122,61 @@ final class RuntimeSupervisor: NSObject {
     private var cachedProfileName: String?
     private var cachedProfilePresent = false
     private var profileCacheUntil: TimeInterval = 0
-    private let snapshotLock = NSLock()
     private var tunnelRecovery = TunnelRecoveryPolicy()
     private let shutdownLock = NSLock()
     private var shutdownRequested = false
+    private var pendingStops = 0
+    private var lifecycleGeneration: UInt64 = 0
     private var tunnelRestartUntil: TimeInterval = 0
+    private var snapshotEpoch: UInt64 = 0
+    private var snapshotInProgress = false
 
-    private var isShuttingDown: Bool {
+    private var isLifecycleCancelled: Bool {
         shutdownLock.lock()
         defer { shutdownLock.unlock() }
-        return shutdownRequested
+        return shutdownRequested || pendingStops > 0
     }
 
-    var tunnelRestartPending: Bool {
+    private func requestGeneration() -> UInt64? {
         shutdownLock.lock()
         defer { shutdownLock.unlock() }
+        return shutdownRequested || pendingStops > 0 ? nil : lifecycleGeneration
+    }
+
+    private func canRunLifecycle(_ generation: UInt64) -> Bool {
+        shutdownLock.lock()
+        defer { shutdownLock.unlock() }
+        return !shutdownRequested && pendingStops == 0 && generation == lifecycleGeneration
+    }
+
+    private func invalidateSnapshots(restarting: Bool = false) {
+        shutdownLock.lock()
+        defer { shutdownLock.unlock() }
+        snapshotEpoch &+= 1
+        if restarting { tunnelRestartUntil = ProcessInfo.processInfo.systemUptime + 30 }
+    }
+
+    private func beginSnapshot() -> UInt64? {
+        shutdownLock.lock()
+        defer { shutdownLock.unlock() }
+        guard !shutdownRequested, pendingStops == 0, !snapshotInProgress else { return nil }
+        snapshotInProgress = true
+        return snapshotEpoch
+    }
+
+    private func finishSnapshot() {
+        shutdownLock.lock()
+        snapshotInProgress = false
+        shutdownLock.unlock()
+    }
+
+    // Only a sample taken after the serialized restart can clear its grace window.
+    func acceptSnapshot(_ sample: Snapshot) -> Bool? {
+        shutdownLock.lock()
+        defer { shutdownLock.unlock() }
+        guard !shutdownRequested, pendingStops == 0, sample.epoch == snapshotEpoch else { return nil }
+        if sample.tunnel || !sample.runtimeRequested { tunnelRestartUntil = 0 }
         return ProcessInfo.processInfo.systemUptime < tunnelRestartUntil
-    }
-
-    private func markTunnelRestart() {
-        shutdownLock.lock()
-        defer { shutdownLock.unlock() }
-        tunnelRestartUntil = ProcessInfo.processInfo.systemUptime + 30
-    }
-
-    func clearTunnelRestart() {
-        shutdownLock.lock()
-        defer { shutdownLock.unlock() }
-        tunnelRestartUntil = 0
     }
 
     func requestShutdown(completion: @escaping () -> Void) {
@@ -219,9 +249,11 @@ final class RuntimeSupervisor: NSObject {
     }
 
     func start() {
+        guard let generation = requestGeneration() else { return }
         lifecycleQueue.async {
             self.maintenanceLock.lock()
-            if !self.isShuttingDown {
+            if self.canRunLifecycle(generation) {
+                if !self.runtimeRequested { self.invalidateSnapshots() }
                 self.runtimeRequested = true
                 self.maintainRuntimeCore()
             }
@@ -231,38 +263,40 @@ final class RuntimeSupervisor: NSObject {
     }
 
     func maintainRuntime() {
-        guard snapshotLock.try() else { return }
-        defer { snapshotLock.unlock() }
-        guard !isShuttingDown else { return }
+        guard maintenanceLock.try() else { return }
+        defer { maintenanceLock.unlock() }
+        guard !isLifecycleCancelled else { return }
+        // Capture the epoch before maintenance; if a restart changes it, sample again.
+        let epoch = beginSnapshot()
         var sample: Snapshot?
-        if maintenanceLock.try() {
-            if runtimeRequested, !isShuttingDown {
-                sample = maintainRuntimeCore(captureSnapshot: true)
-            }
-            maintenanceLock.unlock()
+        if runtimeRequested {
+            sample = maintainRuntimeCore(snapshotEpoch: epoch)
         }
-        deliverSnapshot(sample ?? readSnapshot())
+        if let epoch {
+            deliverSnapshot(sample ?? readSnapshot(epoch: epoch))
+        }
     }
 
     @discardableResult
-    private func maintainRuntimeCore(captureSnapshot: Bool = false) -> Snapshot? {
+    private func maintainRuntimeCore(snapshotEpoch epoch: UInt64? = nil) -> Snapshot? {
         do {
-            guard !isShuttingDown else { return nil }
+            guard !isLifecycleCancelled else { return nil }
             try prepareState()
-            guard !isShuttingDown else { return nil }
+            guard !isLifecycleCancelled else { return nil }
             var backendHealthy = isHealthy(backendHealthURL)
             if !backendHealthy, backendProcess?.isRunning != true {
                 try startBackend()
                 backendHealthy = waitUntilHealthy(backendHealthURL, attempts: 50)
             }
-            guard !isShuttingDown else { return nil }
+            guard !isLifecycleCancelled else { return nil }
             if tunnelOwned, tunnelProcess?.isRunning == true {
                 let health = readTunnelHealth(tunnelHealthURL)
                 let rechecked = try recoverStalledTunnel(health)
-                if captureSnapshot, !rechecked {
+                if let epoch, !rechecked {
                     return Snapshot(backend: backendHealthy, tunnel: isTunnelHealthy(health),
                                     tunnelProfile: hasTunnelProfile(allowCached: true),
-                                    tunnelOwned: tunnelOwned && tunnelProcess?.isRunning == true)
+                                    tunnelOwned: tunnelOwned && tunnelProcess?.isRunning == true,
+                                    epoch: epoch, runtimeRequested: runtimeRequested)
                 }
             } else {
                 tunnelRecovery.resetObservation()
@@ -278,6 +312,12 @@ final class RuntimeSupervisor: NSObject {
     }
 
     func requestStop(completion: (() -> Void)? = nil) {
+        shutdownLock.lock()
+        pendingStops += 1
+        lifecycleGeneration &+= 1
+        snapshotEpoch &+= 1
+        tunnelRestartUntil = 0
+        shutdownLock.unlock()
         lifecycleQueue.async {
             self.stopRequestedRuntime()
             self.publishSnapshot()
@@ -292,18 +332,24 @@ final class RuntimeSupervisor: NSObject {
         defer { maintenanceLock.unlock() }
         runtimeRequested = false
         stopCore()
+        shutdownLock.lock()
+        pendingStops -= 1
+        shutdownLock.unlock()
     }
 
     private func stopCore() {
+        invalidateSnapshots()
         terminate(&tunnelProcess, owned: &tunnelOwned)
         terminate(&backendProcess, owned: &backendOwned)
     }
 
     func restart() {
+        guard let generation = requestGeneration() else { return }
         lifecycleQueue.async {
             self.maintenanceLock.lock()
-            if !self.isShuttingDown {
+            if self.canRunLifecycle(generation) {
                 self.runtimeRequested = true
+                self.invalidateSnapshots(restarting: true)
                 self.stopCore()
                 Thread.sleep(forTimeInterval: 0.4)
                 self.maintainRuntimeCore()
@@ -314,10 +360,15 @@ final class RuntimeSupervisor: NSObject {
     }
 
     func restartTunnel(completion: @escaping (Error?) -> Void) {
+        guard let generation = requestGeneration() else {
+            DispatchQueue.main.async { completion(nil) }
+            return
+        }
         lifecycleQueue.async {
             self.maintenanceLock.lock()
             let error: Error?
             do {
+                guard self.canRunLifecycle(generation) else { throw DesktopError.message("Runtime stop requested.") }
                 try self.restartTunnelCore(automatic: false)
                 error = nil
             } catch let failure {
@@ -325,7 +376,9 @@ final class RuntimeSupervisor: NSObject {
             }
             self.maintenanceLock.unlock()
             self.publishSnapshot()
-            DispatchQueue.main.async { completion(error) }
+            DispatchQueue.main.async {
+                completion(self.canRunLifecycle(generation) ? error : nil)
+            }
         }
     }
 
@@ -342,14 +395,14 @@ final class RuntimeSupervisor: NSObject {
     }
 
     private func restartTunnelCore(automatic: Bool) throws {
-        guard !isShuttingDown, runtimeRequested, automatic || (isHealthy(backendHealthURL) && hasTunnelProfile()) else {
+        guard !isLifecycleCancelled, runtimeRequested, automatic || (isHealthy(backendHealthURL) && hasTunnelProfile()) else {
             throw DesktopError.message("The runtime and tunnel profile must be available.")
         }
         guard tunnelOwned, tunnelProcess?.isRunning == true else {
             throw DesktopError.message("No running tunnel owned by OpenChatX.")
         }
-        guard !isShuttingDown else { throw DesktopError.message("Application is shutting down.") }
-        markTunnelRestart()
+        guard !isLifecycleCancelled else { throw DesktopError.message("Application is shutting down.") }
+        invalidateSnapshots(restarting: true)
         if automatic { tunnelRecovery.markAttempt() } else { tunnelRecovery.resetObservation() }
         appendDesktopLog(automatic
             ? "Automatic tunnel recovery: stalled idle poll exceeded its deadline; keeping local runtime running."
@@ -365,16 +418,17 @@ final class RuntimeSupervisor: NSObject {
 
     func setupTunnel(tunnelID: String?, apiKey: String) {
         let trimmed = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty, let generation = requestGeneration() else { return }
 
         lifecycleQueue.async {
             self.maintenanceLock.lock()
             defer { self.maintenanceLock.unlock() }
             do {
-                guard !self.isShuttingDown else { return }
+                guard self.canRunLifecycle(generation) else { return }
+                self.invalidateSnapshots()
                 try KeychainStore.save(apiKey: trimmed)
                 if !self.hasTunnelProfile() {
-                    guard !self.isShuttingDown else { return }
+                    guard !self.isLifecycleCancelled else { return }
                     let trimmedTunnelID = tunnelID?
                         .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                     guard !trimmedTunnelID.isEmpty else {
@@ -399,7 +453,7 @@ final class RuntimeSupervisor: NSObject {
                     }
                     _ = self.hasTunnelProfile() // Refresh the display cache after setup.
                 }
-                if !self.isShuttingDown, self.runtimeRequested, !self.isTunnelHealthy() {
+                if !self.isLifecycleCancelled, self.runtimeRequested, !self.isTunnelHealthy() {
                     try self.startTunnel()
                 }
             } catch {
@@ -429,33 +483,29 @@ final class RuntimeSupervisor: NSObject {
 
     func publishSnapshot() {
         DispatchQueue.global(qos: .utility).async {
-            guard self.snapshotLock.try() else { return }
-            defer { self.snapshotLock.unlock() }
-            guard !self.isShuttingDown else { return }
-            self.deliverSnapshot(self.readSnapshot())
+            guard self.maintenanceLock.try() else { return }
+            defer { self.maintenanceLock.unlock() }
+            guard let epoch = self.beginSnapshot() else { return }
+            self.deliverSnapshot(self.readSnapshot(epoch: epoch))
         }
     }
 
-    private func readSnapshot() -> Snapshot {
+    private func readSnapshot(epoch: UInt64) -> Snapshot {
         Snapshot(
             backend: isHealthy(backendHealthURL),
             tunnel: isTunnelHealthy(),
             tunnelProfile: hasTunnelProfile(allowCached: true),
-            tunnelOwned: ownsRunningTunnel()
+            tunnelOwned: tunnelOwned && tunnelProcess?.isRunning == true,
+            epoch: epoch,
+            runtimeRequested: runtimeRequested
         )
     }
 
     private func deliverSnapshot(_ snapshot: Snapshot) {
         DispatchQueue.main.async {
-            guard !self.isShuttingDown else { return }
+            self.finishSnapshot()
             self.onSnapshot?(snapshot)
         }
-    }
-
-    private func ownsRunningTunnel() -> Bool {
-        guard maintenanceLock.try() else { return false }
-        defer { maintenanceLock.unlock() }
-        return tunnelOwned && tunnelProcess?.isRunning == true
     }
 
     func fetchDesktopPreferences(completion: @escaping (DesktopPreferences?) -> Void) {
@@ -504,7 +554,7 @@ final class RuntimeSupervisor: NSObject {
     }
 
     private func startBackend() throws {
-        guard !isShuttingDown else { return }
+        guard !isLifecycleCancelled else { return }
         if backendProcess?.isRunning == true { return }
         let configDirectory = appSupport.appendingPathComponent("config", isDirectory: true)
         let process = Process()
@@ -527,6 +577,8 @@ final class RuntimeSupervisor: NSObject {
             // A delayed callback from an old child must not clear a replacement.
             self?.publishSnapshot()
         }
+        guard !isLifecycleCancelled else { return }
+        invalidateSnapshots()
         try process.run()
         backendProcess = process
         backendOwned = true
@@ -534,7 +586,7 @@ final class RuntimeSupervisor: NSObject {
     }
 
     private func startTunnel() throws {
-        guard !isShuttingDown else { return }
+        guard !isLifecycleCancelled else { return }
         if tunnelProcess?.isRunning == true { return }
         tunnelRecovery.resetObservation()
         let process = Process()
@@ -554,6 +606,8 @@ final class RuntimeSupervisor: NSObject {
         process.terminationHandler = { [weak self] _ in
             self?.publishSnapshot()
         }
+        guard !isLifecycleCancelled else { return }
+        invalidateSnapshots()
         try process.run()
         tunnelProcess = process
         tunnelOwned = true
@@ -677,16 +731,10 @@ final class RuntimeSupervisor: NSObject {
         }
 
         let process = Process()
-        let pipe = Pipe()
         process.executableURL = URL(fileURLWithPath: "/bin/zsh")
         process.arguments = ["-lc", "printf %s \"$CONTROL_PLANE_API_KEY\""]
-        process.standardOutput = pipe
-        process.standardError = FileHandle.nullDevice
         do {
-            try process.run()
-            guard waitForLifecycleProcess(process, timeout: 3),
-                  process.terminationStatus == 0 else { return nil }
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            guard let data = try captureLifecycleOutput(process, timeout: 3) else { return nil }
             let value = String(decoding: data, as: UTF8.self)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             return value.isEmpty ? nil : value
@@ -715,7 +763,7 @@ final class RuntimeSupervisor: NSObject {
     private func hasTunnelProfile(named name: String = "openchatx", allowCached: Bool = false) -> Bool {
         profileProbeLock.lock()
         defer { profileProbeLock.unlock() }
-        guard !isShuttingDown else { return false }
+        guard !isLifecycleCancelled else { return false }
         if allowCached, cachedProfileName == name,
            ProcessInfo.processInfo.systemUptime < profileCacheUntil {
             return cachedProfilePresent
@@ -728,18 +776,12 @@ final class RuntimeSupervisor: NSObject {
     }
 
     private func probeTunnelProfile(named name: String) -> Bool {
-        guard !isShuttingDown else { return false }
+        guard !isLifecycleCancelled else { return false }
         do {
-            let pipe = Pipe()
             let process = Process()
             process.executableURL = tunnelExecutable
             process.arguments = ["profiles", "list", "--profile-dir", profileDirectory.path]
-            process.standardOutput = pipe
-            process.standardError = FileHandle.nullDevice
-            try process.run()
-            guard waitForLifecycleProcess(process, timeout: 3),
-                  process.terminationStatus == 0 else { return false }
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            guard let data = try captureLifecycleOutput(process, timeout: 3) else { return false }
             let text = String(decoding: data, as: UTF8.self)
             return text.split(separator: "\n").contains { line in
                 line.split(separator: "\t").first == Substring(name)
@@ -763,10 +805,10 @@ final class RuntimeSupervisor: NSObject {
             semaphore.signal()
         }
         task.resume()
-        _ = semaphore.wait(timeout: .now() + 1.0)
+        let result = semaphore.wait(timeout: .now() + 1.0)
         task.cancel()
         session.invalidateAndCancel()
-        return healthy
+        return result == .success && healthy
     }
 
     private func isTunnelHealthy() -> Bool {
@@ -812,7 +854,7 @@ final class RuntimeSupervisor: NSObject {
 
     private func waitUntilHealthy(_ url: URL, attempts: Int) -> Bool {
         for _ in 0..<attempts {
-            guard !isShuttingDown else { return false }
+            guard !isLifecycleCancelled else { return false }
             if isHealthy(url) { return true }
             Thread.sleep(forTimeInterval: 0.2)
         }
@@ -971,7 +1013,7 @@ final class RuntimeSupervisor: NSObject {
         process.environment = environment
         process.standardOutput = try openLog("tunnel.log")
         process.standardError = process.standardOutput
-        guard !isShuttingDown else { throw DesktopError.message("Application is shutting down.") }
+        guard !isLifecycleCancelled else { throw DesktopError.message("Runtime stop requested.") }
         try process.run()
         guard waitForLifecycleProcess(process, timeout: 30) else {
             throw DesktopError.message("Tunnel setup canceled or timed out.")
@@ -979,12 +1021,58 @@ final class RuntimeSupervisor: NSObject {
         return process.terminationStatus
     }
 
+    // Drain stdout while the child runs, without waiting indefinitely for EOF
+    // if a descendant inherits the pipe. Never persist credential probe output.
+    private func captureLifecycleOutput(_ process: Process, timeout: TimeInterval) throws -> Data? {
+        guard !isLifecycleCancelled else { return nil }
+        let pipe = Pipe()
+        let reader = pipe.fileHandleForReading
+        defer { try? reader.close() }
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+        let fd = reader.fileDescriptor
+        let flags = fcntl(fd, F_GETFL)
+        guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) >= 0 else { return nil }
+        try process.run()
+        try? pipe.fileHandleForWriting.close()
+        let deadline = ProcessInfo.processInfo.systemUptime + timeout
+        var output = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        var reachedEOF = false
+        while !isLifecycleCancelled && ProcessInfo.processInfo.systemUptime < deadline {
+            if reachedEOF {
+                if !process.isRunning {
+                    return process.terminationStatus == 0 ? output : nil
+                }
+            } else {
+                let count = buffer.withUnsafeMutableBytes { bytes in
+                    Darwin.read(fd, bytes.baseAddress, bytes.count)
+                }
+                if count > 0 {
+                    output.append(contentsOf: buffer.prefix(count))
+                    // A profile listing or credential should not require unbounded memory.
+                    if output.count > 1024 * 1024 { break }
+                    continue
+                }
+                if count == 0 {
+                    reachedEOF = true
+                    continue
+                }
+                if errno == EINTR { continue }
+                if errno != EAGAIN && errno != EWOULDBLOCK { break }
+            }
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        _ = waitForLifecycleProcess(process, timeout: 0)
+        return nil
+    }
+
     private func waitForLifecycleProcess(_ process: Process, timeout: TimeInterval) -> Bool {
         let deadline = ProcessInfo.processInfo.systemUptime + timeout
-        while process.isRunning && !isShuttingDown && ProcessInfo.processInfo.systemUptime < deadline {
+        while process.isRunning && !isLifecycleCancelled && ProcessInfo.processInfo.systemUptime < deadline {
             Thread.sleep(forTimeInterval: 0.05)
         }
-        if !process.isRunning { return !isShuttingDown }
+        if !process.isRunning { return !isLifecycleCancelled }
         process.terminate()
         let stopDeadline = ProcessInfo.processInfo.systemUptime + 0.5
         while process.isRunning && ProcessInfo.processInfo.systemUptime < stopDeadline {
@@ -1153,7 +1241,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     private func applyDesktopPreferencesIfNeeded(_ snapshot: RuntimeSupervisor.Snapshot) {
         guard snapshot.backend else { return }
         supervisor.fetchDesktopPreferences { [weak self] preferences in
-            guard let self, let preferences else { return }
+            guard let self, !self.terminationPending, let preferences else { return }
             let firstLoad = !self.desktopPreferencesLoaded
             self.desktopPreferencesLoaded = true
             self.closeToTray = preferences.closeToTray
@@ -1329,6 +1417,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     }
 
     private func render(_ snapshot: RuntimeSupervisor.Snapshot) {
+        guard !terminationPending, let restartPending = supervisor.acceptSnapshot(snapshot) else { return }
         let previous = lastSnapshot
         lastSnapshot = snapshot
         runtimeToolbarItem?.label = snapshot.backend ? "Stop Runtime" : "Start Runtime"
@@ -1339,15 +1428,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         )
         moreToolbarItem?.menu = makeMoreMenu()
         applyDesktopPreferencesIfNeeded(snapshot)
-        if snapshot.tunnel {
+        if !snapshot.runtimeRequested || snapshot.tunnel {
             pendingRestartDisconnect = false
-            supervisor.clearTunnelRestart()
         } else {
-            if previous?.tunnel == true, supervisor.tunnelRestartPending {
+            if previous?.tunnel == true, restartPending {
                 pendingRestartDisconnect = true
             }
             if (previous?.tunnel == true || pendingRestartDisconnect),
-               !supervisor.tunnelRestartPending, snapshot.tunnelProfile {
+               !restartPending, snapshot.tunnelProfile {
                 pendingRestartDisconnect = false
                 notifyTunnelDisconnected()
             }
@@ -1486,7 +1574,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             guard let self else { return }
             self.tunnelRestartInProgress = false
             self.moreToolbarItem?.menu = self.makeMoreMenu()
-            if let error {
+            if !self.terminationPending, let error {
                 let failure = NSAlert(error: error)
                 failure.runModal()
             }

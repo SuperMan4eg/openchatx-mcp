@@ -145,11 +145,13 @@ test("desktop tunnel restart is scoped to the owned tunnel and shares lifecycle 
   assert.doesNotMatch(windowsRestart, /StopCore\(|StartBackend\(|_backendProcess/u)
   assert.match(
     windows,
-    /if \(_runtimeRequested && !_shutdown\.IsCancellationRequested\) await MaintainRuntimeCoreAsync\(\)/u
+    /if \(_runtimeRequested && !_lifecycleCancellation\.IsCancellationRequested\) await MaintainRuntimeCoreAsync\(\)/u
   )
-  assert.match(windows, /_shutdown\.Cancel\(\);\s*await StopAsync\(\)/u)
-  assert.match(windows, /CreateLinkedTokenSource\(_shutdown\.Token\)/u)
-  assert.match(windows, /!_supervisor\.TunnelRestartPending/u)
+  assert.match(windows, /cancellation\.Cancel\(\);\s*await _maintenanceGate\.WaitAsync\(\)/u)
+  assert.match(windows, /CreateLinkedTokenSource\(_lifecycleCancellation\.Token\)/u)
+  assert.match(windows, /sample\.Epoch != _snapshotEpoch/u)
+  assert.match(windows, /_supervisor\.TryAcceptSnapshot\(observation, out var restartPending\)/u)
+  assert.match(windows, /_snapshotUpdateInProgress/u)
 
   const mac = await readFile(join(root, "desktop/macos/OpenChatXApp.swift"), "utf8")
   const macRestart = mac.slice(
@@ -163,18 +165,23 @@ test("desktop tunnel restart is scoped to the owned tunnel and shares lifecycle 
   assert.match(macRestart, /try restartTunnelCore\(automatic: true\)/u)
   assert.match(windowsRestart, /await RestartTunnelCoreAsync\(automatic: true\)/u)
   assert.doesNotMatch(macRestart, /stopCore\(|startBackend\(|backendProcess/u)
-  assert.match(
-    mac,
-    /if runtimeRequested, !isShuttingDown \{\s*sample = maintainRuntimeCore\(captureSnapshot: true\)/u
-  )
-  assert.match(mac, /guard snapshotLock\.try\(\) else \{ return \}/u)
+  assert.match(mac, /beginSnapshot\(\)/u)
   assert.match(mac, /hasTunnelProfile\(allowCached: true\)/u)
   assert.match(windows, /MaintainAndSnapshotAsync\(\)/u)
   assert.match(windows, /HasTunnelProfileAsync\(allowCached: true\)/u)
   assert.match(mac, /shutdownRequested = true[\s\S]*?requestStop\(completion: completion\)/u)
-  assert.match(mac, /waitForLifecycleProcess\(process, timeout: 3\)/u)
+  assert.match(mac, /pendingStops \+= 1[\s\S]*?lifecycleQueue\.async/u)
+  assert.match(mac, /generation == lifecycleGeneration/u)
+  assert.match(windows, /requested\.ThrowIfCancellationRequested\(\)/u)
+  assert.match(windows, /--_pendingStops == 0 && !_shutdownRequested/u)
+  assert.match(mac, /captureLifecycleOutput\(process, timeout: 3\)/u)
+  assert.match(mac, /O_NONBLOCK/u)
+  assert.doesNotMatch(mac, /readDataToEndOfFile\(\)/u)
   assert.match(mac, /waitForLifecycleProcess\(process, timeout: 30\)/u)
-  assert.match(mac, /!supervisor\.tunnelRestartPending/u)
+  assert.match(mac, /sample\.epoch == snapshotEpoch/u)
+  assert.match(mac, /supervisor\.acceptSnapshot\(snapshot\)/u)
+  assert.match(mac, /completion\(self\.canRunLifecycle\(generation\) \? error : nil\)/u)
+  assert.match(mac, /!self\.terminationPending, let error/u)
   assert.doesNotMatch(mac, /self\.(?:backend|tunnel)Process = nil/u)
   assert.match(mac, /return \.terminateLater/u)
   assert.match(mac, /reply\(toApplicationShouldTerminate: true\)/u)

@@ -13,6 +13,12 @@ if (args.Length > 0)
     if (args[0] == "profiles")
     {
         File.AppendAllText(Environment.GetEnvironmentVariable("OPENCHATX_TEST_PROFILE_COUNT")!, "probe\n");
+        var trigger = Environment.GetEnvironmentVariable("OPENCHATX_TEST_HANG_PROFILE");
+        if (File.Exists(trigger))
+        {
+            File.WriteAllText(trigger + ".pid", Environment.ProcessId.ToString());
+            Thread.Sleep(Timeout.Infinite);
+        }
         var index = Array.IndexOf(args, "--profile-dir");
         if (index >= 0 && File.Exists(Path.Combine(args[index + 1], "openchatx.yaml")))
             Console.WriteLine("openchatx\tfixture");
@@ -38,9 +44,6 @@ if (args.Length > 0)
     var listener = new TcpListener(IPAddress.Loopback, port);
     listener.Start();
     Console.WriteLine($"Fixture {(isTunnel ? "tunnel" : "backend")} listening on {port} pid={Environment.ProcessId}");
-    var body = isTunnel
-        ? $"{{\"pid\":{Environment.ProcessId},\"live\":true,\"components\":{{\"control-plane\":{{\"status\":\"degraded\"}}}}}}"
-        : $"{{\"pid\":{Environment.ProcessId}}}";
     while (true)
     {
         using var client = listener.AcceptTcpClient();
@@ -53,6 +56,11 @@ if (args.Length > 0)
             while (!string.IsNullOrEmpty(reader.ReadLine())) { }
             File.AppendAllText(Environment.GetEnvironmentVariable(
                 isTunnel ? "OPENCHATX_TEST_TUNNEL_COUNT" : "OPENCHATX_TEST_BACKEND_COUNT")!, "request\n");
+            var healthyMarker = Environment.GetEnvironmentVariable("OPENCHATX_TEST_HEALTHY_MARKER");
+            var status = File.Exists(healthyMarker) ? "ok" : "degraded";
+            var body = isTunnel
+                ? $"{{\"pid\":{Environment.ProcessId},\"live\":true,\"components\":{{\"control-plane\":{{\"status\":\"{status}\"}}}}}}"
+                : $"{{\"pid\":{Environment.ProcessId}}}";
             var responseBody = body;
             var healthFile = Environment.GetEnvironmentVariable("OPENCHATX_TEST_TUNNEL_HEALTH");
             if (isTunnel && File.Exists(healthFile))
@@ -90,6 +98,10 @@ backendReservation.Stop();
 tunnelReservation.Stop();
 Environment.SetEnvironmentVariable("OPENCHATX_TEST_BACKEND_PORT", backendPort.ToString());
 Environment.SetEnvironmentVariable("OPENCHATX_TEST_TUNNEL_PORT", tunnelPort.ToString());
+var healthyMarkerPath = Path.Combine(root, "healthy-marker");
+Environment.SetEnvironmentVariable("OPENCHATX_TEST_HEALTHY_MARKER", healthyMarkerPath);
+var hangProfilePath = Path.Combine(root, "hang-profile");
+Environment.SetEnvironmentVariable("OPENCHATX_TEST_HANG_PROFILE", hangProfilePath);
 File.WriteAllText(Path.Combine(appData, "config", "openchatx.toml"),
     $"port = {backendPort}\n[tunnel]\nprofile = \"openchatx\"\nhealth_port = {tunnelPort}\n");
 
@@ -155,6 +167,8 @@ try
     Check(sample.HasValue && sample.Value.Backend && sample.Value.TunnelOwned &&
           sample.Value.TunnelProfile && !sample.Value.Tunnel,
         "Maintenance did not return the current snapshot.");
+    Check(supervisor.TryAcceptSnapshot(sample!.Value, out _),
+        "Combined maintenance sample did not retain the current epoch.");
     Check(Count(profileCount) == profilesBefore, "Display started a redundant profile probe.");
     Check(Count(backendCount) == backendBefore + 1 && Count(tunnelCount) == tunnelBefore + 1,
         "Steady maintenance and display must share one request to each endpoint.");
@@ -185,21 +199,39 @@ try
     catch (InvalidOperationException error) when (error.Message == "No running tunnel owned by OpenChatX.") { }
     Check(await ReadPid(tunnelPort) == tunnel, "Unowned tunnel was changed.");
 
+    File.WriteAllText(healthyMarkerPath, "healthy");
+    var oldHealthySample = await supervisor.SnapshotAsync();
+    Check(oldHealthySample.Tunnel, "Expected healthy observation of original tunnel.");
+    File.Delete(healthyMarkerPath);
     using var original = Process.GetProcessById(tunnel);
     _ = original.Handle;
     await supervisor.RestartTunnelAsync();
     Check(supervisor.TunnelRestartPending, "Requested restart must suppress transient disconnect.");
-    supervisor.ClearTunnelRestart();
-    Check(!supervisor.TunnelRestartPending, "Successful reconnect must clear suppression.");
+    Check(!supervisor.TryAcceptSnapshot(oldHealthySample, out _) && supervisor.TunnelRestartPending,
+        "An old healthy observation cleared restart suppression.");
     var replacement = await WaitForPid(tunnelPort);
+    var reconnecting = await supervisor.SnapshotAsync();
+    Check(!reconnecting.Tunnel && supervisor.TryAcceptSnapshot(reconnecting, out var pending) && pending,
+        "A fresh degraded observation must retain restart suppression.");
+    File.WriteAllText(healthyMarkerPath, "healthy");
+    var reconnected = await supervisor.SnapshotAsync();
+    Check(reconnected.Tunnel && supervisor.TryAcceptSnapshot(reconnected, out pending) && !pending,
+        "A fresh healthy observation must clear restart suppression.");
+    File.Delete(healthyMarkerPath);
+    Console.WriteLine("PASS: stale healthy sample rejected; fresh reconnecting sample preserves grace; fresh healthy sample clears grace.");
     Check(replacement != tunnel && original.HasExited, "Old tunnel must exit before replacement.");
     Check(await ReadPid(backendPort) == backend, "Backend was restarted.");
     Console.WriteLine("PASS: owned degraded tunnel restarted; backend PID unchanged; foreign supervisor refused.");
 
     var restart = supervisor.RestartTunnelAsync();
     var stop = supervisor.StopAsync();
-    await Task.WhenAll(restart, stop);
+    try { await restart; } catch (OperationCanceledException) { }
+    await stop;
     await supervisor.MaintainRuntimeAsync();
+    Check(!supervisor.TryAcceptSnapshot(reconnected, out _), "Stop accepted a pre-stop snapshot.");
+    var stoppedSample = await supervisor.SnapshotAsync();
+    Check(!stoppedSample.RuntimeRequested && supervisor.TryAcceptSnapshot(stoppedSample, out var stopPending) && !stopPending,
+        "Intentional stop must not leave restart suppression or report a requested runtime.");
     Check(await ReadPid(backendPort) is null && await ReadPid(tunnelPort) is null,
         "Maintenance revived a deliberately stopped runtime.");
     Console.WriteLine("PASS: restart and stop serialize; maintenance respects manual stop.");
@@ -248,20 +280,46 @@ try
     }
     Check(await ReadPid(tunnelPort) == recoveredTunnel, "Automatic restart budget was exceeded.");
     Console.WriteLine("PASS: remote failures ignored; stalled idle poll recovered once; backend PID unchanged.");
+    File.Delete(healthFilePath);
+    // Expire the display cache so this snapshot must launch a real probe.
+    await Task.Delay(TimeSpan.FromSeconds(10.1));
+    File.WriteAllText(hangProfilePath, "hang");
+    var pendingSnapshot = supervisor.SnapshotAsync();
+    for (var i = 0; i < 80 && !File.Exists(hangProfilePath + ".pid"); i++) await Task.Delay(100);
+    Check(File.Exists(hangProfilePath + ".pid"), "Hung profile fixture did not start.");
+    using (var probe = Process.GetProcessById(int.Parse(File.ReadAllText(hangProfilePath + ".pid"))))
+    {
+        _ = probe.Handle;
+        var timer = Stopwatch.StartNew();
+        await supervisor.StopAsync().WaitAsync(TimeSpan.FromSeconds(8));
+        Check(!supervisor.TryAcceptSnapshot(await pendingSnapshot, out _) && probe.HasExited,
+            "Manual stop did not cancel the profile probe or reject its snapshot.");
+        Console.WriteLine($"PASS: stop canceled hung snapshot profile probe in {timer.ElapsedMilliseconds} ms.");
+    }
+    File.Delete(hangProfilePath);
+    await supervisor.StartAsync();
+    await WaitForPid(backendPort);
+    await WaitForPid(tunnelPort);
     await supervisor.StopAsync();
-    File.Delete(Path.Combine(appData, "tunnel-profiles", "openchatx.yaml"));
     var marker = Path.Combine(root, "init-pid.txt");
     Environment.SetEnvironmentVariable("OPENCHATX_TEST_INIT_MARKER", marker);
     var closing = new RuntimeSupervisor(runtime, appData, _ => "fixture-only", (_, _) => { });
     try
     {
+        await closing.PrepareStateAsync();
+        File.Delete(Path.Combine(appData, "tunnel-profiles", "openchatx.yaml"));
+        await closing.StartAsync();
+        await WaitForPid(backendPort);
+        Check(await ReadPid(tunnelPort) is null, "Tunnel must not start without a profile.");
         var setup = closing.SetupTunnelAsync("fixture-id", "fixture-key");
         for (var i = 0; i < 80 && !File.Exists(marker); i++) await Task.Delay(100);
         Check(File.Exists(marker), "Init fixture did not start.");
         using var init = Process.GetProcessById(int.Parse(File.ReadAllText(marker)));
         _ = init.Handle;
         var elapsed = Stopwatch.StartNew();
-        await closing.ShutdownAsync().WaitAsync(TimeSpan.FromSeconds(8));
+        var queuedStart = closing.StartAsync();
+        await closing.StopAsync().WaitAsync(TimeSpan.FromSeconds(8));
+        await queuedStart;
         try
         {
             await setup;
@@ -269,10 +327,19 @@ try
         }
         catch (OperationCanceledException) { }
         Check(init.HasExited, "Canceled init child survived.");
+        var stopElapsed = elapsed.ElapsedMilliseconds;
+        await closing.MaintainRuntimeAsync();
+        Check(await ReadPid(backendPort) is null && await ReadPid(tunnelPort) is null,
+            "Manual stop allowed a stale queued start.");
+        File.WriteAllText(Path.Combine(appData, "tunnel-profiles", "openchatx.yaml"), "fixture");
+        await closing.StartAsync();
+        await WaitForPid(backendPort);
+        await WaitForPid(tunnelPort);
+        await closing.ShutdownAsync().WaitAsync(TimeSpan.FromSeconds(8));
         await closing.StartAsync();
         Check(await ReadPid(backendPort) is null && await ReadPid(tunnelPort) is null,
-            "Shutdown allowed an explicit queued start.");
-        Console.WriteLine($"PASS: hung init canceled and child exited; shutdown took {elapsed.ElapsedMilliseconds} ms.");
+            "Permanent shutdown allowed a fresh start.");
+        Console.WriteLine($"PASS: hung init canceled by manual stop in {stopElapsed} ms; stale start canceled, fresh start works; shutdown permanent.");
     }
     finally { await closing.ShutdownAsync(); }
 
@@ -287,11 +354,11 @@ try
         using var child = Process.GetProcessById(int.Parse(File.ReadAllText(startupMarker)));
         _ = child.Handle;
         var elapsed = Stopwatch.StartNew();
-        await starting.ShutdownAsync().WaitAsync(TimeSpan.FromSeconds(8));
+        await starting.StopAsync().WaitAsync(TimeSpan.FromSeconds(8));
         await start;
         Check(child.HasExited, "Backend child survived shutdown.");
         Check(await ReadPid(tunnelPort) is null, "Tunnel started after shutdown.");
-        Console.WriteLine($"PASS: shutdown interrupts startup health wait; elapsed {elapsed.ElapsedMilliseconds} ms.");
+        Console.WriteLine($"PASS: manual stop interrupts startup health wait; elapsed {elapsed.ElapsedMilliseconds} ms.");
     }
     finally
     {
