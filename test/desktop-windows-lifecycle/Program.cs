@@ -148,7 +148,8 @@ try
 
     var restart = supervisor.RestartTunnelAsync();
     var stop = supervisor.StopAsync();
-    await Task.WhenAll(restart, stop);
+    try { await restart; } catch (OperationCanceledException) { }
+    await stop;
     await supervisor.MaintainRuntimeAsync();
     Check(await ReadPid(backendPort) is null && await ReadPid(tunnelPort) is null,
         "Maintenance revived a deliberately stopped runtime.");
@@ -164,19 +165,25 @@ try
     Console.WriteLine("PASS: explicit start and full runtime restart still work.");
 
     await supervisor.StopAsync();
-    File.Delete(Path.Combine(appData, "tunnel-profiles", "openchatx.yaml"));
     var marker = Path.Combine(root, "init-pid.txt");
     Environment.SetEnvironmentVariable("OPENCHATX_TEST_INIT_MARKER", marker);
     var closing = new RuntimeSupervisor(runtime, appData, _ => "fixture-only", (_, _) => { });
     try
     {
+        await closing.PrepareStateAsync();
+        File.Delete(Path.Combine(appData, "tunnel-profiles", "openchatx.yaml"));
+        await closing.StartAsync();
+        await WaitForPid(backendPort);
+        Check(await ReadPid(tunnelPort) is null, "Tunnel must not start without a profile.");
         var setup = closing.SetupTunnelAsync("fixture-id", "fixture-key");
         for (var i = 0; i < 80 && !File.Exists(marker); i++) await Task.Delay(100);
         Check(File.Exists(marker), "Init fixture did not start.");
         using var init = Process.GetProcessById(int.Parse(File.ReadAllText(marker)));
         _ = init.Handle;
         var elapsed = Stopwatch.StartNew();
-        await closing.ShutdownAsync().WaitAsync(TimeSpan.FromSeconds(8));
+        var queuedStart = closing.StartAsync();
+        await closing.StopAsync().WaitAsync(TimeSpan.FromSeconds(8));
+        await queuedStart;
         try
         {
             await setup;
@@ -184,10 +191,19 @@ try
         }
         catch (OperationCanceledException) { }
         Check(init.HasExited, "Canceled init child survived.");
+        var stopElapsed = elapsed.ElapsedMilliseconds;
+        await closing.MaintainRuntimeAsync();
+        Check(await ReadPid(backendPort) is null && await ReadPid(tunnelPort) is null,
+            "Manual stop allowed a stale queued start.");
+        File.WriteAllText(Path.Combine(appData, "tunnel-profiles", "openchatx.yaml"), "fixture");
+        await closing.StartAsync();
+        await WaitForPid(backendPort);
+        await WaitForPid(tunnelPort);
+        await closing.ShutdownAsync().WaitAsync(TimeSpan.FromSeconds(8));
         await closing.StartAsync();
         Check(await ReadPid(backendPort) is null && await ReadPid(tunnelPort) is null,
-            "Shutdown allowed an explicit queued start.");
-        Console.WriteLine($"PASS: hung init canceled and child exited; shutdown took {elapsed.ElapsedMilliseconds} ms.");
+            "Permanent shutdown allowed a fresh start.");
+        Console.WriteLine($"PASS: hung init canceled by manual stop in {stopElapsed} ms; stale start canceled, fresh start works; shutdown permanent.");
     }
     finally { await closing.ShutdownAsync(); }
 
@@ -202,11 +218,11 @@ try
         using var child = Process.GetProcessById(int.Parse(File.ReadAllText(startupMarker)));
         _ = child.Handle;
         var elapsed = Stopwatch.StartNew();
-        await starting.ShutdownAsync().WaitAsync(TimeSpan.FromSeconds(8));
+        await starting.StopAsync().WaitAsync(TimeSpan.FromSeconds(8));
         await start;
         Check(child.HasExited, "Backend child survived shutdown.");
         Check(await ReadPid(tunnelPort) is null, "Tunnel started after shutdown.");
-        Console.WriteLine($"PASS: shutdown interrupts startup health wait; elapsed {elapsed.ElapsedMilliseconds} ms.");
+        Console.WriteLine($"PASS: manual stop interrupts startup health wait; elapsed {elapsed.ElapsedMilliseconds} ms.");
     }
     finally
     {

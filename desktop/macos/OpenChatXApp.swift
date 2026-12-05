@@ -26,12 +26,26 @@ final class RuntimeSupervisor: NSObject {
     private let maintenanceLock = NSLock()
     private let shutdownLock = NSLock()
     private var shutdownRequested = false
+    private var pendingStops = 0
+    private var lifecycleGeneration: UInt64 = 0
     private var tunnelRestartUntil: TimeInterval = 0
 
-    private var isShuttingDown: Bool {
+    private var isLifecycleCancelled: Bool {
         shutdownLock.lock()
         defer { shutdownLock.unlock() }
-        return shutdownRequested
+        return shutdownRequested || pendingStops > 0
+    }
+
+    private func requestGeneration() -> UInt64? {
+        shutdownLock.lock()
+        defer { shutdownLock.unlock() }
+        return shutdownRequested || pendingStops > 0 ? nil : lifecycleGeneration
+    }
+
+    private func canRunLifecycle(_ generation: UInt64) -> Bool {
+        shutdownLock.lock()
+        defer { shutdownLock.unlock() }
+        return !shutdownRequested && pendingStops == 0 && generation == lifecycleGeneration
     }
 
     var tunnelRestartPending: Bool {
@@ -122,9 +136,10 @@ final class RuntimeSupervisor: NSObject {
     }
 
     func start() {
+        guard let generation = requestGeneration() else { return }
         lifecycleQueue.async {
             self.maintenanceLock.lock()
-            if !self.isShuttingDown {
+            if self.canRunLifecycle(generation) {
                 self.runtimeRequested = true
                 self.maintainRuntimeCore()
             }
@@ -136,19 +151,19 @@ final class RuntimeSupervisor: NSObject {
     func maintainRuntime() {
         guard maintenanceLock.try() else { return }
         defer { maintenanceLock.unlock() }
-        if runtimeRequested, !isShuttingDown { maintainRuntimeCore() }
+        if runtimeRequested, !isLifecycleCancelled { maintainRuntimeCore() }
     }
 
     private func maintainRuntimeCore() {
         do {
-            guard !isShuttingDown else { return }
+            guard !isLifecycleCancelled else { return }
             try prepareState()
-            guard !isShuttingDown else { return }
+            guard !isLifecycleCancelled else { return }
             if !isHealthy(backendHealthURL), backendProcess?.isRunning != true {
                 try startBackend()
                 _ = waitUntilHealthy(backendHealthURL, attempts: 50)
             }
-            if !isShuttingDown, hasTunnelProfile(), !isTunnelHealthy(), tunnelProcess?.isRunning != true {
+            if !isLifecycleCancelled, hasTunnelProfile(), !isTunnelHealthy(), tunnelProcess?.isRunning != true {
                 try startTunnel()
             }
         } catch {
@@ -157,6 +172,10 @@ final class RuntimeSupervisor: NSObject {
     }
 
     func requestStop(completion: (() -> Void)? = nil) {
+        shutdownLock.lock()
+        pendingStops += 1
+        lifecycleGeneration &+= 1
+        shutdownLock.unlock()
         lifecycleQueue.async {
             self.stopRequestedRuntime()
             self.publishSnapshot()
@@ -171,6 +190,9 @@ final class RuntimeSupervisor: NSObject {
         defer { maintenanceLock.unlock() }
         runtimeRequested = false
         stopCore()
+        shutdownLock.lock()
+        pendingStops -= 1
+        shutdownLock.unlock()
     }
 
     private func stopCore() {
@@ -179,9 +201,10 @@ final class RuntimeSupervisor: NSObject {
     }
 
     func restart() {
+        guard let generation = requestGeneration() else { return }
         lifecycleQueue.async {
             self.maintenanceLock.lock()
-            if !self.isShuttingDown {
+            if self.canRunLifecycle(generation) {
                 self.runtimeRequested = true
                 self.stopCore()
                 Thread.sleep(forTimeInterval: 0.4)
@@ -193,17 +216,21 @@ final class RuntimeSupervisor: NSObject {
     }
 
     func restartTunnel(completion: @escaping (Error?) -> Void) {
+        guard let generation = requestGeneration() else {
+            DispatchQueue.main.async { completion(DesktopError.message("Runtime stop requested.")) }
+            return
+        }
         lifecycleQueue.async {
             self.maintenanceLock.lock()
             let error: Error?
             do {
-                guard !self.isShuttingDown, self.runtimeRequested, self.isHealthy(self.backendHealthURL), self.hasTunnelProfile() else {
+                guard self.canRunLifecycle(generation), self.runtimeRequested, self.isHealthy(self.backendHealthURL), self.hasTunnelProfile() else {
                     throw DesktopError.message("The runtime and tunnel profile must be available.")
                 }
                 guard self.tunnelOwned, self.tunnelProcess?.isRunning == true else {
                     throw DesktopError.message("No running tunnel owned by OpenChatX.")
                 }
-                guard !self.isShuttingDown else { throw DesktopError.message("Application is shutting down.") }
+                guard !self.isLifecycleCancelled else { throw DesktopError.message("Runtime stop requested.") }
                 self.markTunnelRestart()
                 self.appendDesktopLog("Restarting owned tunnel; keeping local runtime running.")
                 guard self.terminate(&self.tunnelProcess, owned: &self.tunnelOwned, requireExit: true) else {
@@ -225,16 +252,16 @@ final class RuntimeSupervisor: NSObject {
 
     func setupTunnel(tunnelID: String?, apiKey: String) {
         let trimmed = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty, let generation = requestGeneration() else { return }
 
         lifecycleQueue.async {
             self.maintenanceLock.lock()
             defer { self.maintenanceLock.unlock() }
             do {
-                guard !self.isShuttingDown else { return }
+                guard self.canRunLifecycle(generation) else { return }
                 try KeychainStore.save(apiKey: trimmed)
                 if !self.hasTunnelProfile() {
-                    guard !self.isShuttingDown else { return }
+                    guard !self.isLifecycleCancelled else { return }
                     let trimmedTunnelID = tunnelID?
                         .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                     guard !trimmedTunnelID.isEmpty else {
@@ -258,7 +285,7 @@ final class RuntimeSupervisor: NSObject {
                         throw DesktopError.message("tunnel-client init exited with code \(result)")
                     }
                 }
-                if !self.isShuttingDown, self.runtimeRequested, !self.isTunnelHealthy() {
+                if !self.isLifecycleCancelled, self.runtimeRequested, !self.isTunnelHealthy() {
                     try self.startTunnel()
                 }
             } catch {
@@ -352,7 +379,7 @@ final class RuntimeSupervisor: NSObject {
     }
 
     private func startBackend() throws {
-        guard !isShuttingDown else { return }
+        guard !isLifecycleCancelled else { return }
         if backendProcess?.isRunning == true { return }
         let configDirectory = appSupport.appendingPathComponent("config", isDirectory: true)
         let process = Process()
@@ -382,7 +409,7 @@ final class RuntimeSupervisor: NSObject {
     }
 
     private func startTunnel() throws {
-        guard !isShuttingDown else { return }
+        guard !isLifecycleCancelled else { return }
         if tunnelProcess?.isRunning == true { return }
         let process = Process()
         process.executableURL = tunnelExecutable
@@ -559,7 +586,7 @@ final class RuntimeSupervisor: NSObject {
     }
 
     private func hasTunnelProfile(named name: String = "openchatx") -> Bool {
-        guard !isShuttingDown else { return false }
+        guard !isLifecycleCancelled else { return false }
         do {
             let pipe = Pipe()
             let process = Process()
@@ -634,7 +661,7 @@ final class RuntimeSupervisor: NSObject {
 
     private func waitUntilHealthy(_ url: URL, attempts: Int) -> Bool {
         for _ in 0..<attempts {
-            guard !isShuttingDown else { return false }
+            guard !isLifecycleCancelled else { return false }
             if isHealthy(url) { return true }
             Thread.sleep(forTimeInterval: 0.2)
         }
@@ -793,7 +820,7 @@ final class RuntimeSupervisor: NSObject {
         process.environment = environment
         process.standardOutput = try openLog("tunnel.log")
         process.standardError = process.standardOutput
-        guard !isShuttingDown else { throw DesktopError.message("Application is shutting down.") }
+        guard !isLifecycleCancelled else { throw DesktopError.message("Runtime stop requested.") }
         try process.run()
         guard waitForLifecycleProcess(process, timeout: 30) else {
             throw DesktopError.message("Tunnel setup canceled or timed out.")
@@ -803,10 +830,10 @@ final class RuntimeSupervisor: NSObject {
 
     private func waitForLifecycleProcess(_ process: Process, timeout: TimeInterval) -> Bool {
         let deadline = ProcessInfo.processInfo.systemUptime + timeout
-        while process.isRunning && !isShuttingDown && ProcessInfo.processInfo.systemUptime < deadline {
+        while process.isRunning && !isLifecycleCancelled && ProcessInfo.processInfo.systemUptime < deadline {
             Thread.sleep(forTimeInterval: 0.05)
         }
-        if !process.isRunning { return !isShuttingDown }
+        if !process.isRunning { return !isLifecycleCancelled }
         process.terminate()
         let stopDeadline = ProcessInfo.processInfo.systemUptime + 0.5
         while process.isRunning && ProcessInfo.processInfo.systemUptime < stopDeadline {

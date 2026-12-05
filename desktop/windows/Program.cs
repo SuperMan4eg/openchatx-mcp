@@ -510,6 +510,7 @@ internal sealed class MainForm : Form
                 await _supervisor.RestartTunnelAsync();
                 await UpdateSnapshotAsync();
             }
+            catch (OperationCanceledException) { }
             catch (Exception error)
             {
                 if (!_shutdownInProgress)
@@ -542,9 +543,11 @@ internal sealed class MainForm : Form
             await _supervisor.SetupTunnelAsync(dialog.TunnelId, dialog.ApiKey);
             await RefreshSnapshotAsync();
         }
+        catch (OperationCanceledException) { }
         catch (Exception error)
         {
-            MessageBox.Show(this, error.Message, DesktopLocalization.T("Tunnel setup failed"), MessageBoxButtons.OK, MessageBoxIcon.Error);
+            if (!_shutdownInProgress)
+                MessageBox.Show(this, error.Message, DesktopLocalization.T("Tunnel setup failed"), MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
     }
 }
@@ -653,7 +656,10 @@ internal sealed class RuntimeSupervisor
     private bool _backendOwned;
     private bool _tunnelOwned;
     private readonly SemaphoreSlim _maintenanceGate = new(1, 1);
-    private readonly CancellationTokenSource _shutdown = new();
+    private readonly object _lifecycleCancellationGate = new();
+    private volatile CancellationTokenSource _lifecycleCancellation = new();
+    private int _pendingStops;
+    private bool _shutdownRequested;
     private long _tunnelRestartUntil;
     public bool TunnelRestartPending => Stopwatch.GetTimestamp() < Interlocked.Read(ref _tunnelRestartUntil);
     public void ClearTunnelRestart() => Interlocked.Exchange(ref _tunnelRestartUntil, 0);
@@ -836,10 +842,11 @@ internal sealed class RuntimeSupervisor
 
     public async Task StartAsync()
     {
+        var requested = _lifecycleCancellation.Token;
         await _maintenanceGate.WaitAsync();
         try
         {
-            if (_shutdown.IsCancellationRequested) return;
+            if (requested.IsCancellationRequested || _lifecycleCancellation.IsCancellationRequested) return;
             _runtimeRequested = true;
             await MaintainRuntimeCoreAsync();
         }
@@ -854,7 +861,7 @@ internal sealed class RuntimeSupervisor
         if (!await _maintenanceGate.WaitAsync(0)) return;
         try
         {
-            if (_runtimeRequested && !_shutdown.IsCancellationRequested) await MaintainRuntimeCoreAsync();
+            if (_runtimeRequested && !_lifecycleCancellation.IsCancellationRequested) await MaintainRuntimeCoreAsync();
         }
         finally
         {
@@ -866,9 +873,9 @@ internal sealed class RuntimeSupervisor
     {
         try
         {
-            _shutdown.Token.ThrowIfCancellationRequested();
+            _lifecycleCancellation.Token.ThrowIfCancellationRequested();
             await PrepareStateAsync();
-            _shutdown.Token.ThrowIfCancellationRequested();
+            _lifecycleCancellation.Token.ThrowIfCancellationRequested();
             if (!await IsHealthyAsync(BackendHealth) && (_backendProcess?.HasExited ?? true))
             {
                 LogStartupStage("runtime-process-start");
@@ -879,12 +886,12 @@ internal sealed class RuntimeSupervisor
                     LogStartupStage("runtime-health-timeout");
             }
 
-            if (!_shutdown.IsCancellationRequested && await HasTunnelProfileAsync() &&
+            if (!_lifecycleCancellation.IsCancellationRequested && await HasTunnelProfileAsync() &&
                 !await IsTunnelRunningAsync() &&
                 (_tunnelProcess?.HasExited ?? true) &&
                 DateTimeOffset.UtcNow >= _nextTunnelStartAllowedAt)
             {
-                _shutdown.Token.ThrowIfCancellationRequested();
+                _lifecycleCancellation.Token.ThrowIfCancellationRequested();
                 LogStartupStage("tunnel-process-start");
                 StartTunnel();
             }
@@ -918,14 +925,22 @@ internal sealed class RuntimeSupervisor
         }
     }
 
-    public async Task ShutdownAsync()
-    {
-        _shutdown.Cancel();
-        await StopAsync();
-    }
+    public Task ShutdownAsync() => StopRequestedAsync(permanent: true);
 
-    public async Task StopAsync()
+    public Task StopAsync() => StopRequestedAsync(permanent: false);
+
+    private async Task StopRequestedAsync(bool permanent)
     {
+        CancellationTokenSource cancellation;
+        lock (_lifecycleCancellationGate)
+        {
+            _shutdownRequested |= permanent;
+            _pendingStops++;
+            cancellation = _lifecycleCancellation;
+        }
+        // Cancel before waiting for the lifecycle gate. Requests already queued
+        // retain the canceled generation; a new generation begins after stop.
+        cancellation.Cancel();
         await _maintenanceGate.WaitAsync();
         try
         {
@@ -934,6 +949,11 @@ internal sealed class RuntimeSupervisor
         }
         finally
         {
+            lock (_lifecycleCancellationGate)
+            {
+                if (--_pendingStops == 0 && !_shutdownRequested)
+                    _lifecycleCancellation = new CancellationTokenSource();
+            }
             _maintenanceGate.Release();
         }
     }
@@ -947,14 +967,15 @@ internal sealed class RuntimeSupervisor
 
     public async Task RestartAsync()
     {
+        var requested = _lifecycleCancellation.Token;
         await _maintenanceGate.WaitAsync();
         try
         {
-            if (_shutdown.IsCancellationRequested) return;
+            if (requested.IsCancellationRequested || _lifecycleCancellation.IsCancellationRequested) return;
             _runtimeRequested = true;
             StopCore();
             await Task.Delay(400);
-            if (!_shutdown.IsCancellationRequested) await MaintainRuntimeCoreAsync();
+            if (!_lifecycleCancellation.IsCancellationRequested) await MaintainRuntimeCoreAsync();
         }
         finally
         {
@@ -964,15 +985,19 @@ internal sealed class RuntimeSupervisor
 
     public async Task RestartTunnelAsync()
     {
+        var requested = _lifecycleCancellation.Token;
         await _maintenanceGate.WaitAsync();
         try
         {
-            _shutdown.Token.ThrowIfCancellationRequested();
-            if (!_runtimeRequested || !await IsHealthyAsync(BackendHealth) || !await HasTunnelProfileAsync())
+            requested.ThrowIfCancellationRequested();
+            _lifecycleCancellation.Token.ThrowIfCancellationRequested();
+            var available = _runtimeRequested && await IsHealthyAsync(BackendHealth) && await HasTunnelProfileAsync();
+            _lifecycleCancellation.Token.ThrowIfCancellationRequested();
+            if (!available)
                 throw new InvalidOperationException("The runtime and tunnel profile must be available.");
             if (!_tunnelOwned || _tunnelProcess is null || _tunnelProcess.HasExited)
                 throw new InvalidOperationException("No running tunnel owned by OpenChatX.");
-            _shutdown.Token.ThrowIfCancellationRequested();
+            _lifecycleCancellation.Token.ThrowIfCancellationRequested();
             Interlocked.Exchange(ref _tunnelRestartUntil, Stopwatch.GetTimestamp() + 30 * Stopwatch.Frequency);
             AppendDesktopLog("Restarting owned tunnel; keeping local runtime running.");
             StopProcess(ref _tunnelProcess, ref _tunnelOwned, requireExit: true);
@@ -988,10 +1013,12 @@ internal sealed class RuntimeSupervisor
 
     public async Task SetupTunnelAsync(string? tunnelId, string apiKey)
     {
+        var requested = _lifecycleCancellation.Token;
         await _maintenanceGate.WaitAsync();
         try
         {
-            _shutdown.Token.ThrowIfCancellationRequested();
+            requested.ThrowIfCancellationRequested();
+            _lifecycleCancellation.Token.ThrowIfCancellationRequested();
             await SetupTunnelCoreAsync(tunnelId, apiKey);
         }
         finally
@@ -1009,7 +1036,7 @@ internal sealed class RuntimeSupervisor
 
         if (!await HasTunnelProfileAsync())
         {
-            _shutdown.Token.ThrowIfCancellationRequested();
+            _lifecycleCancellation.Token.ThrowIfCancellationRequested();
             var trimmedTunnelId = tunnelId?.Trim() ?? "";
             if (trimmedTunnelId.Length == 0) throw new InvalidOperationException("Tunnel ID is required for first-time setup.");
 
@@ -1031,12 +1058,12 @@ internal sealed class RuntimeSupervisor
             if (exitCode != 0) throw new InvalidOperationException($"tunnel-client init exited with code {exitCode}.");
         }
 
-        if (_runtimeRequested && !_shutdown.IsCancellationRequested && !await IsTunnelRunningAsync()) StartTunnel();
+        if (_runtimeRequested && !_lifecycleCancellation.IsCancellationRequested && !await IsTunnelRunningAsync()) StartTunnel();
     }
 
     private void StartBackend()
     {
-        _shutdown.Token.ThrowIfCancellationRequested();
+        _lifecycleCancellation.Token.ThrowIfCancellationRequested();
         if (_backendProcess is { HasExited: false }) return;
 
         var configDirectory = Path.Combine(_appSupport, "config");
@@ -1060,7 +1087,7 @@ internal sealed class RuntimeSupervisor
 
     private void StartTunnel()
     {
-        _shutdown.Token.ThrowIfCancellationRequested();
+        _lifecycleCancellation.Token.ThrowIfCancellationRequested();
         if (_tunnelProcess is { HasExited: false }) return;
 
         var startInfo = NewProcessStartInfo(
@@ -1237,7 +1264,7 @@ internal sealed class RuntimeSupervisor
 
     private async Task<bool> HasTunnelProfileAsync()
     {
-        if (_shutdown.IsCancellationRequested || !File.Exists(_tunnelExecutable)) return false;
+        if (_lifecycleCancellation.IsCancellationRequested || !File.Exists(_tunnelExecutable)) return false;
         try
         {
             var info = new ProcessStartInfo(_tunnelExecutable)
@@ -1253,7 +1280,7 @@ internal sealed class RuntimeSupervisor
             info.ArgumentList.Add(_profileDirectory);
             using var process = Process.Start(info);
             if (process is null) return false;
-            using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(_shutdown.Token);
+            using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(_lifecycleCancellation.Token);
             cancellation.CancelAfter(TunnelProfileProbeTimeout);
             var outputTask = process.StandardOutput.ReadToEndAsync(cancellation.Token);
             var errorTask = process.StandardError.ReadToEndAsync(cancellation.Token);
@@ -1343,9 +1370,9 @@ internal sealed class RuntimeSupervisor
     {
         for (var attempt = 0; attempt < attempts; attempt++)
         {
-            _shutdown.Token.ThrowIfCancellationRequested();
+            _lifecycleCancellation.Token.ThrowIfCancellationRequested();
             if (await IsHealthyAsync(uri)) return true;
-            await Task.Delay(200, _shutdown.Token);
+            await Task.Delay(200, _lifecycleCancellation.Token);
         }
         return false;
     }
@@ -1405,13 +1432,13 @@ internal sealed class RuntimeSupervisor
 
     private async Task<int> RunAndWaitAsync(string executable, IEnumerable<string> arguments, Dictionary<string, string?> environment)
     {
-        _shutdown.Token.ThrowIfCancellationRequested();
+        _lifecycleCancellation.Token.ThrowIfCancellationRequested();
         var logPath = Path.Combine(LogsDirectory, "tunnel.log");
         var startInfo = NewProcessStartInfo(executable, arguments, logPath);
         startInfo.WorkingDirectory = _runtimeRoot;
         ApplyEnvironment(startInfo, environment);
         using var process = StartLoggedProcess(startInfo, logPath);
-        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(_shutdown.Token);
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(_lifecycleCancellation.Token);
         cancellation.CancelAfter(TimeSpan.FromSeconds(30));
         try
         {
@@ -1422,7 +1449,8 @@ internal sealed class RuntimeSupervisor
         {
             if (!process.HasExited) process.Kill(entireProcessTree: true);
             process.WaitForExit(3000);
-            throw;
+            _lifecycleCancellation.Token.ThrowIfCancellationRequested();
+            throw new TimeoutException("Tunnel setup timed out.");
         }
     }
 
