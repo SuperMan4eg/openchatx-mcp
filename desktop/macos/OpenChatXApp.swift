@@ -1,7 +1,98 @@
 import AppKit
+import CoreFoundation
 import Foundation
 import Security
 import WebKit
+
+// Conservative recovery of a stuck polling loop, not a second retry policy.
+// Missing or non-idle health evidence always defers to the official client.
+struct TunnelRecoveryPolicy {
+    private var candidate: String?
+    private var firstPollAge = 0.0
+    private var firstObserved = 0.0
+    private var observations = 0
+    private var attempted = false
+
+    mutating func resetObservation() {
+        candidate = nil
+        observations = 0
+    }
+
+    mutating func markAttempt() {
+        attempted = true
+        resetObservation()
+    }
+
+    mutating func observe(_ snapshot: [String: Any]?, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        guard !attempted else { return false }
+        guard let (key, age) = stalledIdlePoll(snapshot) else {
+            resetObservation()
+            return false
+        }
+        if candidate != key || age < firstPollAge {
+            candidate = key
+            firstPollAge = age
+            firstObserved = now
+            observations = 1
+            return false
+        }
+        observations += 1
+        return observations >= 3 && now - firstObserved >= 10 && age - firstPollAge >= 10
+    }
+
+    private func stalledIdlePoll(_ snapshot: [String: Any]?) -> (String, Double)? {
+        guard let root = snapshot, number(root["schema_version"]) == 1,
+              flag(root["live"]), flag(root["ready"]),
+              root["truncated"] == nil || falseFlag(root["truncated"]),
+              let runtime = root["runtime"] as? [String: Any],
+              runtime["lifecycle"] as? String == "running",
+              let components = root["components"] as? [String: Any],
+              let plane = components["control-plane"] as? [String: Any],
+              plane["state"] as? String == "polling", plane["status"] as? String == "ok",
+              let poll = plane["details"] as? [String: Any],
+              number(poll["consecutive_failures"]) == 0,
+              poll["http_status"] == nil, poll["failure_category"] == nil, poll["next_retry"] == nil,
+              let queue = components["queue"] as? [String: Any],
+              queue["status"] as? String == "ok", queue["state"] as? String == "available",
+              let queueDetails = queue["details"] as? [String: Any], number(queueDetails["depth"]) == 0,
+              let dispatcher = components["dispatcher"] as? [String: Any],
+              let dispatchDetails = dispatcher["details"] as? [String: Any],
+              number(dispatchDetails["active"]) == 0, flag(dispatchDetails["accepting"]),
+              let delivery = components["response-delivery"] as? [String: Any],
+              let deliveryDetails = delivery["details"] as? [String: Any],
+              number(deliveryDetails["in_progress"]) == 0,
+              let age = number(poll["current_poll_age_seconds"]),
+              let deadline = number(poll["deadline_seconds"]), deadline > 0, age >= deadline + 30,
+              let instance = runtime["instance_id"] as? String, !instance.isEmpty,
+              let attempt = poll["last_attempt"] as? String, isTimestamp(attempt),
+              let success = poll["last_success"] as? String, isTimestamp(success)
+        else { return nil }
+        return (instance + "/" + attempt, age)
+    }
+
+    private func number(_ value: Any?) -> Double? {
+        guard let n = value as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(),
+              n.doubleValue.isFinite else { return nil }
+        return n.doubleValue
+    }
+
+    private func flag(_ value: Any?) -> Bool {
+        guard let n = value as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() else { return false }
+        return n.boolValue
+    }
+
+    private func falseFlag(_ value: Any?) -> Bool {
+        guard let n = value as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() else { return false }
+        return !n.boolValue
+    }
+
+    private func isTimestamp(_ value: String) -> Bool {
+        let formatter = ISO8601DateFormatter()
+        if formatter.date(from: value) != nil { return true }
+        formatter.formatOptions.insert(.withFractionalSeconds)
+        return formatter.date(from: value) != nil
+    }
+}
 
 final class RuntimeSupervisor: NSObject {
     private static let defaultRuntimePort = 8001
@@ -24,6 +115,7 @@ final class RuntimeSupervisor: NSObject {
     private var backendProcess: Process?
     private var tunnelProcess: Process?
     private let maintenanceLock = NSLock()
+    private var tunnelRecovery = TunnelRecoveryPolicy()
     private let lifecycleQueue = DispatchQueue(label: "openchatx.desktop.lifecycle", qos: .userInitiated)
     private var runtimeRequested = true
     private(set) var backendOwned = false
@@ -110,8 +202,13 @@ final class RuntimeSupervisor: NSObject {
                 try startBackend()
                 _ = waitUntilHealthy(backendHealthURL, attempts: 50)
             }
-            if hasTunnelProfile(), !isTunnelHealthy(), tunnelProcess?.isRunning != true {
-                try startTunnel()
+            if tunnelOwned, tunnelProcess?.isRunning == true {
+                try recoverStalledTunnel()
+            } else {
+                tunnelRecovery.resetObservation()
+                if hasTunnelProfile(), !isTunnelHealthy(), tunnelProcess?.isRunning != true {
+                    try startTunnel()
+                }
             }
         } catch {
             appendDesktopLog("Runtime maintenance failed: \(error.localizedDescription)")
@@ -157,20 +254,7 @@ final class RuntimeSupervisor: NSObject {
             self.maintenanceLock.lock()
             let error: Error?
             do {
-                guard self.runtimeRequested, self.isHealthy(self.backendHealthURL), self.hasTunnelProfile() else {
-                    throw DesktopError.message("The runtime and tunnel profile must be available.")
-                }
-                guard self.tunnelOwned, self.tunnelProcess?.isRunning == true else {
-                    throw DesktopError.message("No running tunnel owned by OpenChatX.")
-                }
-                self.appendDesktopLog("Restarting owned tunnel; keeping local runtime running.")
-                guard self.terminate(&self.tunnelProcess, owned: &self.tunnelOwned, requireExit: true) else {
-                    throw DesktopError.message("Tunnel process did not exit.")
-                }
-                guard !self.isHealthy(self.tunnelHealthURL) else {
-                    throw DesktopError.message("Another tunnel is already running.")
-                }
-                try self.startTunnel()
+                try self.restartTunnelCore(automatic: false)
                 error = nil
             } catch let failure {
                 error = failure
@@ -179,6 +263,36 @@ final class RuntimeSupervisor: NSObject {
             self.publishSnapshot()
             DispatchQueue.main.async { completion(error) }
         }
+    }
+
+    private func recoverStalledTunnel() throws {
+        guard tunnelRecovery.observe(readTunnelHealth(tunnelHealthURL)) else { return }
+        guard isHealthy(backendHealthURL), hasTunnelProfile(),
+              tunnelRecovery.observe(readTunnelHealth(tunnelHealthURL)) else {
+            tunnelRecovery.resetObservation()
+            return
+        }
+        try restartTunnelCore(automatic: true)
+    }
+
+    private func restartTunnelCore(automatic: Bool) throws {
+        guard runtimeRequested, automatic || (isHealthy(backendHealthURL) && hasTunnelProfile()) else {
+            throw DesktopError.message("The runtime and tunnel profile must be available.")
+        }
+        guard tunnelOwned, tunnelProcess?.isRunning == true else {
+            throw DesktopError.message("No running tunnel owned by OpenChatX.")
+        }
+        if automatic { tunnelRecovery.markAttempt() } else { tunnelRecovery.resetObservation() }
+        appendDesktopLog(automatic
+            ? "Automatic tunnel recovery: stalled idle poll exceeded its deadline; keeping local runtime running."
+            : "Restarting owned tunnel; keeping local runtime running.")
+        guard terminate(&tunnelProcess, owned: &tunnelOwned, requireExit: true) else {
+            throw DesktopError.message("Tunnel process did not exit.")
+        }
+        guard !isHealthy(tunnelHealthURL) else {
+            throw DesktopError.message("Another tunnel is already running.")
+        }
+        try startTunnel()
     }
 
     func setupTunnel(tunnelID: String?, apiKey: String) {
@@ -338,6 +452,7 @@ final class RuntimeSupervisor: NSObject {
 
     private func startTunnel() throws {
         if tunnelProcess?.isRunning == true { return }
+        tunnelRecovery.resetObservation()
         let process = Process()
         process.executableURL = tunnelExecutable
         process.arguments = [
@@ -558,8 +673,17 @@ final class RuntimeSupervisor: NSObject {
     }
 
     private func isTunnelHealthy(_ url: URL) -> Bool {
+        guard let json = readTunnelHealth(url),
+              json["live"] as? Bool == true,
+              let components = json["components"] as? [String: Any],
+              let controlPlane = components["control-plane"] as? [String: Any]
+        else { return false }
+        return controlPlane["status"] as? String == "ok"
+    }
+
+    private func readTunnelHealth(_ url: URL) -> [String: Any]? {
         let semaphore = DispatchSemaphore(value: 0)
-        var healthy = false
+        var snapshot: [String: Any]?
         var request = URLRequest(url: url)
         request.timeoutInterval = 0.7
         request.setValue("close", forHTTPHeaderField: "Connection")
@@ -570,19 +694,15 @@ final class RuntimeSupervisor: NSObject {
                 let http = response as? HTTPURLResponse,
                 (200..<300).contains(http.statusCode),
                 let data,
-                let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                json["live"] as? Bool == true,
-                let components = json["components"] as? [String: Any],
-                let controlPlane = components["control-plane"] as? [String: Any],
-                controlPlane["status"] as? String == "ok"
+                let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
             else { return }
-            healthy = true
+            snapshot = json
         }
         task.resume()
-        _ = semaphore.wait(timeout: .now() + 1.0)
+        let result = semaphore.wait(timeout: .now() + 1.0)
         task.cancel()
         session.invalidateAndCancel()
-        return healthy
+        return result == .success ? snapshot : nil
     }
 
     private func waitUntilHealthy(_ url: URL, attempts: Int) -> Bool {

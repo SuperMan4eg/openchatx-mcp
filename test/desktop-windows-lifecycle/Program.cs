@@ -3,6 +3,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using OpenChatX.Desktop;
 
 // The fixture also acts as the two bundled child processes. It never uses the
@@ -25,7 +26,6 @@ if (args.Length > 0)
     var body = isTunnel
         ? $"{{\"pid\":{Environment.ProcessId},\"live\":true,\"components\":{{\"control-plane\":{{\"status\":\"degraded\"}}}}}}"
         : $"{{\"pid\":{Environment.ProcessId}}}";
-    var response = Encoding.UTF8.GetBytes($"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {Encoding.UTF8.GetByteCount(body)}\r\nConnection: close\r\n\r\n{body}");
     while (true)
     {
         using var client = listener.AcceptTcpClient();
@@ -36,6 +36,15 @@ if (args.Length > 0)
             using var stream = client.GetStream();
             using var reader = new StreamReader(stream, leaveOpen: true);
             while (!string.IsNullOrEmpty(reader.ReadLine())) { }
+            var responseBody = body;
+            var healthFile = Environment.GetEnvironmentVariable("OPENCHATX_TEST_TUNNEL_HEALTH");
+            if (isTunnel && File.Exists(healthFile))
+            {
+                var health = JsonNode.Parse(File.ReadAllText(healthFile!))!.AsObject();
+                health["pid"] = Environment.ProcessId;
+                responseBody = health.ToJsonString();
+            }
+            var response = Encoding.UTF8.GetBytes($"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {Encoding.UTF8.GetByteCount(responseBody)}\r\nConnection: close\r\n\r\n{responseBody}");
             stream.Write(response);
         }
         catch (IOException) { }
@@ -73,8 +82,12 @@ var fixture = Path.Combine(bin, "OpenChatX.Windows.LifecycleTests.exe");
 File.Copy(fixture, Path.Combine(bin, "node.exe"));
 File.Copy(fixture, Path.Combine(bin, "tunnel-client.exe"));
 
+var healthFilePath = Path.Combine(root, "fixture-health.json");
+Environment.SetEnvironmentVariable("OPENCHATX_TEST_TUNNEL_HEALTH", healthFilePath);
+var clock = TimeSpan.Zero;
 RuntimeSupervisor CreateSupervisor() => new(runtime, appData, _ => "fixture-only",
-    (_, _) => throw new InvalidOperationException("The test must not write credentials."));
+    (_, _) => throw new InvalidOperationException("The test must not write credentials."),
+    new TunnelRecoveryPolicy(() => clock));
 var supervisor = CreateSupervisor();
 using var http = new HttpClient { Timeout = TimeSpan.FromMilliseconds(500) };
 async Task<int?> ReadPid(int port)
@@ -145,6 +158,42 @@ try
           await WaitForPid(tunnelPort) != restartedTunnel,
         "Explicit full runtime restart must still replace both children.");
     Console.WriteLine("PASS: explicit start and full runtime restart still work.");
+
+    RecoveryPolicyTests.Run();
+    var stableBackend = await WaitForPid(backendPort);
+    var stalledTunnel = await WaitForPid(tunnelPort);
+    // Repeated remote failures must not trigger the desktop recovery path.
+    for (var i = 0; i < 4; i++)
+    {
+        var remoteFailure = RecoveryPolicyTests.Snapshot(100 + i * 5);
+        var poll = remoteFailure["components"]!["control-plane"]!;
+        poll["status"] = "degraded";
+        poll["state"] = "backoff";
+        poll["details"]!["http_status"] = 403;
+        poll["details"]!["consecutive_failures"] = 1;
+        File.WriteAllText(healthFilePath, remoteFailure.ToJsonString());
+        clock += TimeSpan.FromSeconds(5);
+        await supervisor.MaintainRuntimeAsync();
+    }
+    Check(await ReadPid(tunnelPort) == stalledTunnel, "Remote 403 restarted the tunnel.");
+    // Three advancing observations of a single overdue idle poll trigger one restart.
+    for (var i = 0; i < 3; i++)
+    {
+        File.WriteAllText(healthFilePath, RecoveryPolicyTests.Snapshot(100 + i * 5).ToJsonString());
+        clock += TimeSpan.FromSeconds(5);
+        await supervisor.MaintainRuntimeAsync();
+    }
+    var recoveredTunnel = await WaitForPid(tunnelPort);
+    Check(recoveredTunnel != stalledTunnel, "Stalled idle poll did not trigger recovery.");
+    Check(await ReadPid(backendPort) == stableBackend, "Automatic recovery restarted backend.");
+    for (var i = 0; i < 4; i++)
+    {
+        File.WriteAllText(healthFilePath, RecoveryPolicyTests.Snapshot(200 + i * 5).ToJsonString());
+        clock += TimeSpan.FromSeconds(5);
+        await supervisor.MaintainRuntimeAsync();
+    }
+    Check(await ReadPid(tunnelPort) == recoveredTunnel, "Automatic restart budget was exceeded.");
+    Console.WriteLine("PASS: remote failures ignored; stalled idle poll recovered once; backend PID unchanged.");
 }
 catch
 {
