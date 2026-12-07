@@ -92,8 +92,16 @@ try {
     throw new Error("Windows desktop dashboard HTML was not served.")
   }
 
-  const tunnelExit = await runExitCode(tunnelClient, ["--help"])
-  if (tunnelExit !== 0) throw new Error("Bundled Windows tunnel-client failed to execute.")
+  for (const args of [
+    ["--version"],
+    ["run", "--help"],
+    ["init", "--help"],
+    ["profiles", "list", "--help"],
+  ]) {
+    if ((await runExitCode(tunnelClient, args)) !== 0) {
+      throw new Error(`Bundled tunnel-client failed to execute: ${args.join(" ")}`)
+    }
+  }
 
   console.log(`Windows desktop runtime smoke test passed on port ${port}.`)
 } finally {

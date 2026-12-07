@@ -135,6 +135,7 @@ async function tunnelHealth(starting: boolean): Promise<CapabilityHealthComponen
       { signal: controller.signal }
     )
     const payload = response.ok ? await response.json().catch(() => undefined) : undefined
+    controller.signal.throwIfAborted()
     const operational = isTunnelOperational(payload)
     return {
       id: "tunnel",
@@ -143,7 +144,7 @@ async function tunnelHealth(starting: boolean): Promise<CapabilityHealthComponen
       status: tunnelHealthStatus(operational, starting),
       ...tunnelHealthDetail(operational, starting, response.status, response.ok, payload),
     }
-  } catch (error) {
+  } catch {
     return {
       id: "tunnel",
       kind: "tunnel",
@@ -151,7 +152,11 @@ async function tunnelHealth(starting: boolean): Promise<CapabilityHealthComponen
       status: starting ? "starting" : "unavailable",
       ...(starting
         ? {}
-        : { detail: error instanceof Error ? error.message : "Tunnel health check failed" }),
+        : {
+            detail: controller.signal.aborted
+              ? "Tunnel health endpoint timed out"
+              : "Tunnel health endpoint unreachable",
+          }),
     }
   } finally {
     clearTimeout(timeout)
@@ -167,19 +172,59 @@ export function tunnelHealthStatus(
   return "unavailable"
 }
 
-function tunnelHealthDetail(
+export function tunnelHealthDetail(
   operational: boolean,
   starting: boolean,
   status: number,
   responseOk: boolean,
   payload?: unknown
 ): Pick<CapabilityHealthComponent, "detail"> {
+  const health = asRecord(payload)
+  const components = asRecord(health?.components)
+  const controlPlane = asRecord(components?.["control-plane"])
+  const polling = asRecord(controlPlane?.details)
   if (operational) {
-    const suffix = tunnelMcpObservation(payload) === "unobserved" ? " · MCP probe unobserved" : ""
-    return { detail: `profile ${MCP_CONFIG.tunnel.profile} · control plane connected${suffix}` }
+    const observations = [`profile ${MCP_CONFIG.tunnel.profile}`, "control plane connected"]
+    if (tunnelMcpObservation(payload) === "unobserved") observations.push("MCP probe unobserved")
+    if (asRecord(components?.mcp)?.status === "degraded") {
+      observations.push("MCP observation degraded")
+    }
+    if (asRecord(components?.["response-delivery"])?.status === "degraded") {
+      observations.push("Response delivery degraded")
+    }
+    if (asRecord(components?.queue)?.state === "backpressured") {
+      observations.push("Local command queue backpressured")
+    }
+    return { detail: observations.join(" · ") }
   }
   if (starting) return {}
-  return { detail: responseOk ? "Tunnel control plane is not connected" : `HTTP ${status}` }
+  if (!responseOk) return { detail: `Tunnel health endpoint HTTP ${status}` }
+  if (!health || typeof health.live !== "boolean") {
+    return { detail: "Tunnel health response unavailable or invalid" }
+  }
+  if (!health.live) return { detail: "Tunnel client is not live" }
+  if (controlPlane?.status === "unknown" || !controlPlane) {
+    return { detail: "Control-plane connection not yet observed" }
+  }
+  const failure = tunnelPollFailure(
+    polling?.http_status,
+    polling?.failure_category ?? controlPlane.reason_code
+  )
+  return { detail: controlPlane.state === "backoff" ? `${failure} · retry pending` : failure }
+}
+
+function tunnelPollFailure(httpStatus: unknown, category: unknown): string {
+  if (
+    typeof httpStatus === "number" &&
+    Number.isInteger(httpStatus) &&
+    httpStatus >= 400 &&
+    httpStatus <= 599
+  ) {
+    return `Control-plane HTTP ${httpStatus}`
+  }
+  if (category === "timeout") return "Control-plane poll timed out"
+  if (category === "network_error") return "Control-plane network error"
+  return "Tunnel control plane is not connected"
 }
 
 export function tunnelMcpObservation(value: unknown): "observed" | "unobserved" {

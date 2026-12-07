@@ -324,6 +324,19 @@ try
         await starting.ShutdownAsync();
         Environment.SetEnvironmentVariable("OPENCHATX_TEST_STARTUP_MARKER", null);
     }
+
+    var sessionEnding = CreateSupervisor();
+    try
+    {
+        await sessionEnding.StartAsync();
+        var sessionBackend = await WaitForPid(backendPort);
+        var sessionTunnel = await WaitForPid(tunnelPort);
+        await SessionEndingTests.RunAsync(sessionEnding, sessionBackend, sessionTunnel, hangProfilePath);
+        await sessionEnding.StartAsync();
+        Check(await ReadPid(backendPort) is null && await ReadPid(tunnelPort) is null,
+            "Confirmed session end allowed the runtime to restart.");
+    }
+    finally { await sessionEnding.ShutdownAsync(); }
 }
 catch
 {

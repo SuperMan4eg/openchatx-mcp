@@ -1,4 +1,4 @@
-import type { Messages } from "../types"
+import type { Messages } from "../types.js"
 
 export const ja: Messages = {
   "language.english": "English",
@@ -263,6 +263,22 @@ export const ja: Messages = {
   "status.toolsSkills": "{tools} 個のツール、{skills} 個の Skills",
   "status.modelProfiles": "{count} 個の有効なモデル Profile",
   "status.profileOpenchatx": "プロファイル openchatx",
+  "status.tunnel.connected": "制御プレーンに接続済み",
+  "status.tunnel.mcpUnobserved": "MCP プローブ未観測",
+  "status.tunnel.mcpDegraded": "MCP の異常を観測",
+  "status.tunnel.deliveryDegraded": "応答配信の異常を観測",
+  "status.tunnel.queueBackpressured": "ローカルコマンドキューが混雑",
+  "status.tunnel.endpointHttp": "トンネルのヘルス API が HTTP {status} を返しました",
+  "status.tunnel.invalidHealth": "トンネルのヘルス応答がないか無効です",
+  "status.tunnel.notLive": "トンネルクライアントが稼働していません",
+  "status.tunnel.unobserved": "制御プレーンへの接続はまだ観測されていません",
+  "status.tunnel.controlHttp": "制御プレーン HTTP {status}",
+  "status.tunnel.pollTimeout": "制御プレーンのポーリングがタイムアウト",
+  "status.tunnel.networkError": "制御プレーンのネットワークエラー",
+  "status.tunnel.notConnected": "制御プレーンに接続されていません",
+  "status.tunnel.retryPending": "再試行待ち",
+  "status.tunnel.endpointUnreachable": "トンネルのヘルス API に接続できません",
+  "status.tunnel.endpointTimeout": "トンネルのヘルス API がタイムアウト",
   "status.configuredUnavailable": "設定済みですが現在利用できません",
   "status.health.healthy": "正常",
   "status.health.starting": "起動中",
