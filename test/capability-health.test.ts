@@ -4,6 +4,7 @@ import test from "node:test"
 import {
   CapabilityHealthService,
   isTunnelOperational,
+  tunnelHealthDetail,
   tunnelHealthStatus,
   tunnelMcpObservation,
 } from "../src/capabilities/health.js"
@@ -94,4 +95,136 @@ test("tunnel startup grace reports starting instead of a false unavailable alert
   assert.equal(tunnelHealthStatus(false, true), "starting")
   assert.equal(tunnelHealthStatus(false, false), "unavailable")
   assert.equal(tunnelHealthStatus(true, true), "healthy")
+})
+
+test("tunnel detail distinguishes remote HTTP failures from local endpoint failures", () => {
+  assert.deepEqual(tunnelHealthDetail(false, false, 503, false), {
+    detail: "Tunnel health endpoint HTTP 503",
+  })
+  assert.deepEqual(
+    tunnelHealthDetail(false, false, 200, true, {
+      live: true,
+      components: {
+        "control-plane": {
+          status: "degraded",
+          state: "backoff",
+          details: { http_status: 403, failure_category: "http_error" },
+        },
+      },
+    }),
+    { detail: "Control-plane HTTP 403 · retry pending" }
+  )
+})
+
+test("tunnel detail reports poll timeouts and network errors without raw error data", () => {
+  for (const [category, message] of [
+    ["timeout", "Control-plane poll timed out"],
+    ["network_error", "Control-plane network error"],
+    ["unexpected", "Tunnel control plane is not connected"],
+  ]) {
+    assert.deepEqual(
+      tunnelHealthDetail(false, false, 200, true, {
+        live: true,
+        components: {
+          "control-plane": {
+            status: "degraded",
+            reason_code: category,
+            details: { error: "secret data", http_status: "403" },
+          },
+        },
+      }),
+      { detail: message }
+    )
+  }
+})
+
+test("tunnel detail handles missing, invalid, and unobserved health data", () => {
+  assert.deepEqual(tunnelHealthDetail(false, true, 503, false), {})
+  assert.deepEqual(tunnelHealthDetail(false, false, 200, true, []), {
+    detail: "Tunnel health response unavailable or invalid",
+  })
+  assert.deepEqual(tunnelHealthDetail(false, false, 200, true, { live: false }), {
+    detail: "Tunnel client is not live",
+  })
+  assert.deepEqual(tunnelHealthDetail(false, false, 200, true, { live: true }), {
+    detail: "Control-plane connection not yet observed",
+  })
+})
+
+test("connected tunnel detail retains degraded observations and queue backpressure", () => {
+  const payload = {
+    live: true,
+    components: {
+      "control-plane": { status: "ok", state: "backpressured" },
+      mcp: { status: "degraded" },
+      "response-delivery": { status: "degraded" },
+      queue: { state: "backpressured" },
+    },
+  }
+  assert.equal(isTunnelOperational(payload), true)
+  const { detail } = tunnelHealthDetail(true, false, 200, true, payload)
+  assert.ok(detail?.includes("MCP observation degraded"))
+  assert.ok(detail?.includes("Response delivery degraded"))
+  assert.ok(detail?.includes("Local command queue backpressured"))
+})
+
+test("capability snapshot exposes control-plane HTTP errors from the health endpoint", async (t) => {
+  const startedAt = Date.now()
+  const now = t.mock.method(Date, "now", () => startedAt)
+  const health = new CapabilityHealthService()
+  now.mock.mockImplementation(() => startedAt + 20_000)
+  t.mock.method(globalThis, "fetch", async () =>
+    Response.json({
+      live: true,
+      ready: true,
+      components: {
+        "control-plane": {
+          status: "degraded",
+          state: "backoff",
+          details: { http_status: 503 },
+        },
+      },
+    })
+  )
+  const snapshot = await health.snapshot()
+  const tunnel = snapshot.components.find((component) => component.id === "tunnel")
+  assert.equal(tunnel?.status, "unavailable")
+  assert.equal(tunnel?.detail, "Control-plane HTTP 503 · retry pending")
+  assert.equal(snapshot.status, "degraded")
+})
+
+test("capability snapshot reports a local health endpoint failure without exposing raw errors", async (t) => {
+  const startedAt = Date.now()
+  const now = t.mock.method(Date, "now", () => startedAt)
+  const health = new CapabilityHealthService()
+  now.mock.mockImplementation(() => startedAt + 20_000)
+  t.mock.method(globalThis, "fetch", async () => {
+    throw new Error("private diagnostic detail")
+  })
+  const snapshot = await health.snapshot()
+  const tunnel = snapshot.components.find((component) => component.id === "tunnel")
+  assert.equal(tunnel?.status, "unavailable")
+  assert.equal(tunnel?.detail, "Tunnel health endpoint unreachable")
+})
+
+test("capability snapshot distinguishes a local health timeout from a remote poll timeout", async (t) => {
+  const startedAt = Date.now()
+  const now = t.mock.method(Date, "now", () => startedAt)
+  const health = new CapabilityHealthService()
+  now.mock.mockImplementation(() => startedAt + 20_000)
+  t.mock.method(
+    globalThis,
+    "fetch",
+    async (_input: Parameters<typeof fetch>[0], options?: Parameters<typeof fetch>[1]) => {
+      return await new Promise<Response>((_resolve, reject) => {
+        options?.signal?.addEventListener("abort", () => reject(new Error("aborted")), {
+          once: true,
+        })
+      })
+    }
+  )
+  const snapshot = await health.snapshot()
+  const tunnel = snapshot.components.find((component) => component.id === "tunnel")
+  assert.equal(tunnel?.status, "unavailable")
+  assert.equal(tunnel?.detail, "Tunnel health endpoint timed out")
 })
