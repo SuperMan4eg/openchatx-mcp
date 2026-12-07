@@ -35,7 +35,7 @@ internal static class Program
 internal sealed class MainForm : Form
 {
     private static readonly TimeSpan WebViewInitializationTimeout = TimeSpan.FromSeconds(15);
-    private readonly RuntimeSupervisor _supervisor = new();
+    private readonly RuntimeSupervisor _supervisor;
     private readonly WebView2 _webView = new() { Dock = DockStyle.Fill };
     private readonly ToolStrip _toolbar = new() { GripStyle = ToolStripGripStyle.Hidden, Dock = DockStyle.Top };
     private readonly ToolStripButton _runtimeButton = new() { DisplayStyle = ToolStripItemDisplayStyle.Text };
@@ -49,6 +49,7 @@ internal sealed class MainForm : Form
     private RuntimeSnapshot _snapshot = new(false, false, false, false);
     private bool _shutdownInProgress;
     private bool _shutdownComplete;
+    private Task? _shutdownTask;
     private bool _webReady;
     private bool _allowClose;
     private bool _desktopPreferencesLoaded;
@@ -56,8 +57,11 @@ internal sealed class MainForm : Form
     private bool _notificationsEnabled = true;
     private bool _notifyTunnelDisconnected = true;
 
-    public MainForm()
+    public MainForm() : this(new RuntimeSupervisor()) { }
+
+    internal MainForm(RuntimeSupervisor supervisor)
     {
+        _supervisor = supervisor;
         Text = "OpenChatX";
         Width = 1240;
         Height = 820;
@@ -79,6 +83,7 @@ internal sealed class MainForm : Form
         _trayIcon = BuildTrayIcon();
         Shown += async (_, _) => await InitializeAsync();
         FormClosing += OnFormClosing;
+        FormClosed += OnFormClosed;
         _timer.Tick += async (_, _) => await RefreshSnapshotAsync();
     }
 
@@ -332,6 +337,9 @@ internal sealed class MainForm : Form
 
     private async void OnFormClosing(object? sender, FormClosingEventArgs args)
     {
+        // WM_QUERYENDSESSION is only a query. Never veto Windows shutdown,
+        // even if an ordinary asynchronous close is already in progress.
+        if (args.CloseReason == CloseReason.WindowsShutDown) return;
         if (_shutdownComplete) return;
         if (_shutdownInProgress)
         {
@@ -346,19 +354,42 @@ internal sealed class MainForm : Form
         }
 
         args.Cancel = true;
-        _shutdownInProgress = true;
-        _timer.Stop();
-        _toolbar.Enabled = false;
-        _trayIcon.Visible = false;
-        _trayIcon.Dispose();
         try
         {
-            await _supervisor.ShutdownAsync();
+            await BeginShutdown();
         }
         finally
         {
             _shutdownComplete = true;
             if (!IsDisposed && IsHandleCreated) BeginInvoke(new Action(Close));
+        }
+    }
+
+    private Task BeginShutdown()
+    {
+        if (_shutdownTask is not null) return _shutdownTask;
+        _shutdownInProgress = true;
+        _timer.Stop();
+        _toolbar.Enabled = false;
+        _trayIcon.Visible = false;
+        _trayIcon.Dispose();
+        // The supervisor must be able to complete while the UI is not pumping messages.
+        return _shutdownTask = Task.Run(() => _supervisor.ShutdownAsync());
+    }
+
+    private void OnFormClosed(object? sender, FormClosedEventArgs args)
+    {
+        if (args.CloseReason != CloseReason.WindowsShutDown) return;
+        // FormClosed for WindowsShutDown corresponds to confirmed WM_ENDSESSION.
+        // A canceled session end must leave the runtime untouched.
+        try
+        {
+            BeginShutdown().WaitAsync(TimeSpan.FromSeconds(3)).GetAwaiter().GetResult();
+        }
+        catch (Exception error)
+        {
+            // Best effort within the OS shutdown budget; never veto session end.
+            Debug.WriteLine("Session-ending cleanup: " + error.Message);
         }
     }
 
@@ -837,7 +868,7 @@ internal sealed class RuntimeSupervisor
 
     public async Task PrepareStateAsync()
     {
-        await _statePreparationGate.WaitAsync();
+        await _statePreparationGate.WaitAsync().ConfigureAwait(false);
         try
         {
             if (_statePrepared) return;
@@ -876,13 +907,13 @@ internal sealed class RuntimeSupervisor
     public async Task StartAsync()
     {
         var requested = _lifecycleCancellation.Token;
-        await _maintenanceGate.WaitAsync();
+        await _maintenanceGate.WaitAsync().ConfigureAwait(false);
         try
         {
             if (requested.IsCancellationRequested || _lifecycleCancellation.IsCancellationRequested) return;
             if (!_runtimeRequested) InvalidateSnapshots();
             _runtimeRequested = true;
-            await MaintainRuntimeCoreAsync();
+            await MaintainRuntimeCoreAsync().ConfigureAwait(false);
         }
         finally
         {
@@ -892,10 +923,10 @@ internal sealed class RuntimeSupervisor
 
     public async Task MaintainRuntimeAsync()
     {
-        if (!await _maintenanceGate.WaitAsync(0)) return;
+        if (!await _maintenanceGate.WaitAsync(0).ConfigureAwait(false)) return;
         try
         {
-            if (_runtimeRequested && !_lifecycleCancellation.IsCancellationRequested) await MaintainRuntimeCoreAsync();
+            if (_runtimeRequested && !_lifecycleCancellation.IsCancellationRequested) await MaintainRuntimeCoreAsync().ConfigureAwait(false);
         }
         finally
         {
@@ -908,20 +939,20 @@ internal sealed class RuntimeSupervisor
         try
         {
             _lifecycleCancellation.Token.ThrowIfCancellationRequested();
-            await PrepareStateAsync();
+            await PrepareStateAsync().ConfigureAwait(false);
             _lifecycleCancellation.Token.ThrowIfCancellationRequested();
-            if (!await IsHealthyAsync(BackendHealth) && (_backendProcess?.HasExited ?? true))
+            if (!await IsHealthyAsync(BackendHealth).ConfigureAwait(false) && (_backendProcess?.HasExited ?? true))
             {
                 LogStartupStage("runtime-process-start");
                 StartBackend();
-                if (await WaitUntilHealthyAsync(BackendHealth, 50))
+                if (await WaitUntilHealthyAsync(BackendHealth, 50).ConfigureAwait(false))
                     LogStartupStage("runtime-healthy");
                 else
                     LogStartupStage("runtime-health-timeout");
             }
 
-            if (!_lifecycleCancellation.IsCancellationRequested && await HasTunnelProfileAsync() &&
-                !await IsTunnelRunningAsync() &&
+            if (!_lifecycleCancellation.IsCancellationRequested && await HasTunnelProfileAsync().ConfigureAwait(false) &&
+                !await IsTunnelRunningAsync().ConfigureAwait(false) &&
                 (_tunnelProcess?.HasExited ?? true) &&
                 DateTimeOffset.UtcNow >= _nextTunnelStartAllowedAt)
             {
@@ -938,14 +969,14 @@ internal sealed class RuntimeSupervisor
 
     public async Task<RuntimeSnapshot> SnapshotAsync()
     {
-        await _maintenanceGate.WaitAsync();
+        await _maintenanceGate.WaitAsync().ConfigureAwait(false);
         try
         {
             var epoch = SnapshotEpoch;
             return new RuntimeSnapshot(
-                await IsHealthyAsync(BackendHealth),
-                await IsTunnelHealthyAsync(),
-                await HasTunnelProfileAsync(),
+                await IsHealthyAsync(BackendHealth).ConfigureAwait(false),
+                await IsTunnelHealthyAsync().ConfigureAwait(false),
+                await HasTunnelProfileAsync().ConfigureAwait(false),
                 _tunnelOwned && _tunnelProcess is { HasExited: false },
                 epoch, _runtimeRequested
             );
@@ -974,7 +1005,7 @@ internal sealed class RuntimeSupervisor
         // Cancel before waiting for the lifecycle gate. Requests already queued
         // retain the canceled generation; a new generation begins after stop.
         cancellation.Cancel();
-        await _maintenanceGate.WaitAsync();
+        await _maintenanceGate.WaitAsync().ConfigureAwait(false);
         try
         {
             _runtimeRequested = false;
@@ -1002,15 +1033,15 @@ internal sealed class RuntimeSupervisor
     public async Task RestartAsync()
     {
         var requested = _lifecycleCancellation.Token;
-        await _maintenanceGate.WaitAsync();
+        await _maintenanceGate.WaitAsync().ConfigureAwait(false);
         try
         {
             if (requested.IsCancellationRequested || _lifecycleCancellation.IsCancellationRequested) return;
             _runtimeRequested = true;
             InvalidateSnapshots(restarting: true);
             StopCore();
-            await Task.Delay(400);
-            if (!_lifecycleCancellation.IsCancellationRequested) await MaintainRuntimeCoreAsync();
+            await Task.Delay(400).ConfigureAwait(false);
+            if (!_lifecycleCancellation.IsCancellationRequested) await MaintainRuntimeCoreAsync().ConfigureAwait(false);
         }
         finally
         {
@@ -1021,12 +1052,12 @@ internal sealed class RuntimeSupervisor
     public async Task RestartTunnelAsync()
     {
         var requested = _lifecycleCancellation.Token;
-        await _maintenanceGate.WaitAsync();
+        await _maintenanceGate.WaitAsync().ConfigureAwait(false);
         try
         {
             requested.ThrowIfCancellationRequested();
             _lifecycleCancellation.Token.ThrowIfCancellationRequested();
-            var available = _runtimeRequested && await IsHealthyAsync(BackendHealth) && await HasTunnelProfileAsync();
+            var available = _runtimeRequested && await IsHealthyAsync(BackendHealth).ConfigureAwait(false) && await HasTunnelProfileAsync().ConfigureAwait(false);
             _lifecycleCancellation.Token.ThrowIfCancellationRequested();
             if (!available)
                 throw new InvalidOperationException("The runtime and tunnel profile must be available.");
@@ -1036,7 +1067,7 @@ internal sealed class RuntimeSupervisor
             InvalidateSnapshots(restarting: true);
             AppendDesktopLog("Restarting owned tunnel; keeping local runtime running.");
             StopProcess(ref _tunnelProcess, ref _tunnelOwned, requireExit: true);
-            if (await IsHealthyAsync(TunnelHealth))
+            if (await IsHealthyAsync(TunnelHealth).ConfigureAwait(false))
                 throw new InvalidOperationException("Another tunnel is already running.");
             StartTunnel();
         }
@@ -1049,13 +1080,13 @@ internal sealed class RuntimeSupervisor
     public async Task SetupTunnelAsync(string? tunnelId, string apiKey)
     {
         var requested = _lifecycleCancellation.Token;
-        await _maintenanceGate.WaitAsync();
+        await _maintenanceGate.WaitAsync().ConfigureAwait(false);
         try
         {
             requested.ThrowIfCancellationRequested();
             _lifecycleCancellation.Token.ThrowIfCancellationRequested();
             InvalidateSnapshots();
-            await SetupTunnelCoreAsync(tunnelId, apiKey);
+            await SetupTunnelCoreAsync(tunnelId, apiKey).ConfigureAwait(false);
         }
         finally
         {
@@ -1070,7 +1101,7 @@ internal sealed class RuntimeSupervisor
 
         _writeCredential("OpenChatX/CONTROL_PLANE_API_KEY", trimmedKey);
 
-        if (!await HasTunnelProfileAsync())
+        if (!await HasTunnelProfileAsync().ConfigureAwait(false))
         {
             _lifecycleCancellation.Token.ThrowIfCancellationRequested();
             var trimmedTunnelId = tunnelId?.Trim() ?? "";
@@ -1090,11 +1121,11 @@ internal sealed class RuntimeSupervisor
                     "--force"
                 },
                 RuntimeEnvironment(trimmedKey, includeTunnelKey: true)
-            );
+            ).ConfigureAwait(false);
             if (exitCode != 0) throw new InvalidOperationException($"tunnel-client init exited with code {exitCode}.");
         }
 
-        if (_runtimeRequested && !_lifecycleCancellation.IsCancellationRequested && !await IsTunnelRunningAsync()) StartTunnel();
+        if (_runtimeRequested && !_lifecycleCancellation.IsCancellationRequested && !await IsTunnelRunningAsync().ConfigureAwait(false)) StartTunnel();
     }
 
     private void StartBackend()
@@ -1326,7 +1357,7 @@ internal sealed class RuntimeSupervisor
             var errorTask = process.StandardError.ReadToEndAsync(cancellation.Token);
             try
             {
-                await process.WaitForExitAsync(cancellation.Token);
+                await process.WaitForExitAsync(cancellation.Token).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -1334,7 +1365,7 @@ internal sealed class RuntimeSupervisor
                 process.WaitForExit(3000);
                 try
                 {
-                    await Task.WhenAll(outputTask, errorTask);
+                    await Task.WhenAll(outputTask, errorTask).ConfigureAwait(false);
                 }
                 catch
                 {
@@ -1345,8 +1376,8 @@ internal sealed class RuntimeSupervisor
                     : "Tunnel profile probe timed out after 3 seconds.");
                 return false;
             }
-            var output = await outputTask;
-            _ = await errorTask;
+            var output = await outputTask.ConfigureAwait(false);
+            _ = await errorTask.ConfigureAwait(false);
             return process.ExitCode == 0 &&
                    output.Split('\n').Any(line => line.Split('\t').FirstOrDefault()?.Trim() == TunnelProfile);
         }
@@ -1360,7 +1391,7 @@ internal sealed class RuntimeSupervisor
     {
         try
         {
-            using var response = await _http.GetAsync(uri);
+            using var response = await _http.GetAsync(uri).ConfigureAwait(false);
             return response.IsSuccessStatusCode;
         }
         catch
@@ -1373,10 +1404,10 @@ internal sealed class RuntimeSupervisor
     {
         try
         {
-            using var response = await _http.GetAsync(TunnelHealth);
+            using var response = await _http.GetAsync(TunnelHealth).ConfigureAwait(false);
             if (!response.IsSuccessStatusCode) return false;
-            await using var stream = await response.Content.ReadAsStreamAsync();
-            using var document = await JsonDocument.ParseAsync(stream);
+            using var stream = await response.Content.ReadAsStreamAsync().ConfigureAwait(false);
+            using var document = await JsonDocument.ParseAsync(stream).ConfigureAwait(false);
             var root = document.RootElement;
             return root.TryGetProperty("live", out var live) && live.ValueKind == JsonValueKind.True;
         }
@@ -1390,10 +1421,10 @@ internal sealed class RuntimeSupervisor
     {
         try
         {
-            using var response = await _http.GetAsync(TunnelHealth);
+            using var response = await _http.GetAsync(TunnelHealth).ConfigureAwait(false);
             if (!response.IsSuccessStatusCode) return false;
-            await using var stream = await response.Content.ReadAsStreamAsync();
-            using var document = await JsonDocument.ParseAsync(stream);
+            using var stream = await response.Content.ReadAsStreamAsync().ConfigureAwait(false);
+            using var document = await JsonDocument.ParseAsync(stream).ConfigureAwait(false);
             var root = document.RootElement;
             if (!root.TryGetProperty("live", out var live) || live.ValueKind != JsonValueKind.True)
                 return false;
@@ -1414,8 +1445,8 @@ internal sealed class RuntimeSupervisor
         for (var attempt = 0; attempt < attempts; attempt++)
         {
             _lifecycleCancellation.Token.ThrowIfCancellationRequested();
-            if (await IsHealthyAsync(uri)) return true;
-            await Task.Delay(200, _lifecycleCancellation.Token);
+            if (await IsHealthyAsync(uri).ConfigureAwait(false)) return true;
+            await Task.Delay(200, _lifecycleCancellation.Token).ConfigureAwait(false);
         }
         return false;
     }
@@ -1485,7 +1516,7 @@ internal sealed class RuntimeSupervisor
         cancellation.CancelAfter(TimeSpan.FromSeconds(30));
         try
         {
-            await process.WaitForExitAsync(cancellation.Token);
+            await process.WaitForExitAsync(cancellation.Token).ConfigureAwait(false);
             return process.ExitCode;
         }
         catch (OperationCanceledException)
