@@ -269,6 +269,7 @@ async function writeRuntimePackageJson(destination: string): Promise<void> {
         private: true,
         type: "module",
         dependencies,
+        overrides: raw.overrides,
       },
       null,
       2
