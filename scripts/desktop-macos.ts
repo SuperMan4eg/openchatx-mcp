@@ -20,7 +20,7 @@ const cachePath = join(outputRoot, "cache")
 const dmgPath = join(outputRoot, "OpenChatX.dmg")
 const notarizationZipPath = join(outputRoot, "OpenChatX-notarization.zip")
 const nodeVersion = process.versions.node
-const tunnelClientVersion = process.env.OPENCHATX_TUNNEL_CLIENT_VERSION?.trim() || "v0.0.15"
+const tunnelClientVersion = process.env.OPENCHATX_TUNNEL_CLIENT_VERSION?.trim() || "v0.0.22"
 const notaryProfile = process.env.OPENCHATX_NOTARY_PROFILE?.trim() || "openchatx-notary"
 
 if (process.platform !== "darwin") {

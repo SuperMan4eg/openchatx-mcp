@@ -24,7 +24,7 @@ const shellPublish = join(bundleRoot, "shell-publish")
 const zipPath = join(outputRoot, `OpenChatX-windows-${targetArch}.zip`)
 const nodeVersion = process.versions.node
 const packageVersion = await readPackageVersion()
-const tunnelClientVersion = process.env.OPENCHATX_TUNNEL_CLIENT_VERSION?.trim() || "v0.0.15"
+const tunnelClientVersion = process.env.OPENCHATX_TUNNEL_CLIENT_VERSION?.trim() || "v0.0.22"
 
 if (command === "build") {
   await buildWindowsDesktop()

@@ -88,8 +88,16 @@ try {
   const html = await dashboard.text()
   if (!html.includes("root")) throw new Error("Desktop dashboard HTML was not served.")
 
-  const tunnelCheck = await runExitCode(tunnelClient, ["--help"])
-  if (tunnelCheck !== 0) throw new Error("Bundled tunnel-client failed to execute.")
+  for (const args of [
+    ["--version"],
+    ["run", "--help"],
+    ["init", "--help"],
+    ["profiles", "list", "--help"],
+  ]) {
+    if ((await runExitCode(tunnelClient, args)) !== 0) {
+      throw new Error(`Bundled tunnel-client failed to execute: ${args.join(" ")}`)
+    }
+  }
 
   console.log(`Desktop runtime smoke test passed on port ${port}.`)
   console.log(`Bundled runtime instance: ${instance.slice(0, 12)}…`)

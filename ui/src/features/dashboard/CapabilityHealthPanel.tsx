@@ -5,6 +5,7 @@ import { Badge } from "../../components/ui/badge"
 import { Card, CardContent, CardHeader } from "../../components/ui/card"
 import { useI18n } from "../../i18n"
 import { fetchCapabilityHealth } from "../../lib/api"
+import { localizeTunnelDetail } from "../../lib/tunnel-health-detail"
 import type { CapabilityHealthSnapshot, CapabilityHealthStatus } from "../../types"
 
 export function CapabilityHealthPanel() {
@@ -73,8 +74,12 @@ export function CapabilityHealthPanel() {
               <HealthIcon status={component.status} />
               <span className="truncate">{localizeComponentName(component.name, t)}</span>
             </div>
-            <p className="mt-1 truncate text-xs text-muted-foreground">
-              {localizeHealthDetail(component.detail, component.status, t)}
+            <p
+              className={`mt-1 text-xs text-muted-foreground ${component.kind === "tunnel" ? "break-words" : "truncate"}`}
+            >
+              {component.kind === "tunnel" && component.detail
+                ? localizeTunnelDetail(component.detail, t)
+                : localizeHealthDetail(component.detail, component.status, t)}
             </p>
           </div>
         ))}
