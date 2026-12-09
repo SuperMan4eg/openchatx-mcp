@@ -688,6 +688,7 @@ internal sealed class RuntimeSupervisor
     private bool _backendOwned;
     private bool _tunnelOwned;
     private readonly SemaphoreSlim _maintenanceGate = new(1, 1);
+    private readonly TunnelRecoveryPolicy _tunnelRecovery;
     private readonly object _lifecycleCancellationGate = new();
     private volatile CancellationTokenSource _lifecycleCancellation = new();
     private int _pendingStops;
@@ -752,8 +753,10 @@ internal sealed class RuntimeSupervisor
     }
 
     internal RuntimeSupervisor(string runtimeRoot, string appSupport,
-        Func<string, string?> readCredential, Action<string, string> writeCredential)
+        Func<string, string?> readCredential, Action<string, string> writeCredential,
+        TunnelRecoveryPolicy? tunnelRecovery = null)
     {
+        _tunnelRecovery = tunnelRecovery ?? new TunnelRecoveryPolicy();
         _runtimeRoot = runtimeRoot;
         _readCredential = readCredential;
         _writeCredential = writeCredential;
@@ -951,14 +954,23 @@ internal sealed class RuntimeSupervisor
                     LogStartupStage("runtime-health-timeout");
             }
 
-            if (!_lifecycleCancellation.IsCancellationRequested && await HasTunnelProfileAsync().ConfigureAwait(false) &&
-                !await IsTunnelRunningAsync().ConfigureAwait(false) &&
-                (_tunnelProcess?.HasExited ?? true) &&
-                DateTimeOffset.UtcNow >= _nextTunnelStartAllowedAt)
+            _lifecycleCancellation.Token.ThrowIfCancellationRequested();
+            if (_tunnelOwned && _tunnelProcess is { HasExited: false })
             {
-                _lifecycleCancellation.Token.ThrowIfCancellationRequested();
-                LogStartupStage("tunnel-process-start");
-                StartTunnel();
+                await RecoverStalledTunnelAsync().ConfigureAwait(false);
+            }
+            else
+            {
+                _tunnelRecovery.ResetObservation();
+                if (await HasTunnelProfileAsync().ConfigureAwait(false) &&
+                    !await IsTunnelRunningAsync().ConfigureAwait(false) &&
+                    (_tunnelProcess?.HasExited ?? true) &&
+                    DateTimeOffset.UtcNow >= _nextTunnelStartAllowedAt)
+                {
+                    LogStartupStage("tunnel-process-start");
+                    StartTunnel();
+                }
+
             }
         }
         catch (Exception error)
@@ -1056,25 +1068,47 @@ internal sealed class RuntimeSupervisor
         try
         {
             requested.ThrowIfCancellationRequested();
-            _lifecycleCancellation.Token.ThrowIfCancellationRequested();
-            var available = _runtimeRequested && await IsHealthyAsync(BackendHealth).ConfigureAwait(false) && await HasTunnelProfileAsync().ConfigureAwait(false);
-            _lifecycleCancellation.Token.ThrowIfCancellationRequested();
-            if (!available)
-                throw new InvalidOperationException("The runtime and tunnel profile must be available.");
-            if (!_tunnelOwned || _tunnelProcess is null || _tunnelProcess.HasExited)
-                throw new InvalidOperationException("No running tunnel owned by OpenChatX.");
-            _lifecycleCancellation.Token.ThrowIfCancellationRequested();
-            InvalidateSnapshots(restarting: true);
-            AppendDesktopLog("Restarting owned tunnel; keeping local runtime running.");
-            StopProcess(ref _tunnelProcess, ref _tunnelOwned, requireExit: true);
-            if (await IsHealthyAsync(TunnelHealth).ConfigureAwait(false))
-                throw new InvalidOperationException("Another tunnel is already running.");
-            StartTunnel();
+            await RestartTunnelCoreAsync(automatic: false).ConfigureAwait(false);
         }
         finally
         {
             _maintenanceGate.Release();
         }
+    }
+
+    private async Task RecoverStalledTunnelAsync()
+    {
+        if (!_tunnelRecovery.Observe(await ReadTunnelHealthAsync().ConfigureAwait(false))) return;
+        // Recheck local prerequisites and idle evidence immediately before taking action.
+        if (!await IsHealthyAsync(BackendHealth).ConfigureAwait(false) || !await HasTunnelProfileAsync().ConfigureAwait(false) ||
+            !_tunnelRecovery.Observe(await ReadTunnelHealthAsync().ConfigureAwait(false)))
+        {
+            _tunnelRecovery.ResetObservation();
+            return;
+        }
+        await RestartTunnelCoreAsync(automatic: true).ConfigureAwait(false);
+    }
+
+    private async Task RestartTunnelCoreAsync(bool automatic)
+    {
+        _lifecycleCancellation.Token.ThrowIfCancellationRequested();
+        var available = _runtimeRequested && (automatic || (await IsHealthyAsync(BackendHealth).ConfigureAwait(false) && await HasTunnelProfileAsync().ConfigureAwait(false)));
+        _lifecycleCancellation.Token.ThrowIfCancellationRequested();
+        if (!available)
+            throw new InvalidOperationException("The runtime and tunnel profile must be available.");
+        if (!_tunnelOwned || _tunnelProcess is null || _tunnelProcess.HasExited)
+            throw new InvalidOperationException("No running tunnel owned by OpenChatX.");
+        _lifecycleCancellation.Token.ThrowIfCancellationRequested();
+        InvalidateSnapshots(restarting: true);
+        if (automatic) _tunnelRecovery.MarkAttempt();
+        else _tunnelRecovery.ResetObservation();
+        AppendDesktopLog(automatic
+            ? "Automatic tunnel recovery: stalled idle poll exceeded its deadline; keeping local runtime running."
+            : "Restarting owned tunnel; keeping local runtime running.");
+        StopProcess(ref _tunnelProcess, ref _tunnelOwned, requireExit: true);
+        if (await IsHealthyAsync(TunnelHealth).ConfigureAwait(false))
+            throw new InvalidOperationException("Another tunnel is already running.");
+        StartTunnel();
     }
 
     public async Task SetupTunnelAsync(string? tunnelId, string apiKey)
@@ -1180,6 +1214,7 @@ internal sealed class RuntimeSupervisor
             )
         );
 
+        _tunnelRecovery.ResetObservation();
         _nextTunnelStartAllowedAt = DateTimeOffset.UtcNow + TunnelRestartBackoff;
         _lifecycleCancellation.Token.ThrowIfCancellationRequested();
         InvalidateSnapshots();
@@ -1400,44 +1435,41 @@ internal sealed class RuntimeSupervisor
         }
     }
 
-    private async Task<bool> IsTunnelRunningAsync()
+    private async Task<JsonElement?> ReadTunnelHealthAsync()
     {
         try
         {
             using var response = await _http.GetAsync(TunnelHealth).ConfigureAwait(false);
-            if (!response.IsSuccessStatusCode) return false;
+            if (!response.IsSuccessStatusCode) return null;
             using var stream = await response.Content.ReadAsStreamAsync().ConfigureAwait(false);
             using var document = await JsonDocument.ParseAsync(stream).ConfigureAwait(false);
-            var root = document.RootElement;
-            return root.TryGetProperty("live", out var live) && live.ValueKind == JsonValueKind.True;
+            return document.RootElement.ValueKind == JsonValueKind.Object
+                ? document.RootElement.Clone() : null;
         }
         catch
         {
-            return false;
+            return null;
         }
+    }
+
+    private async Task<bool> IsTunnelRunningAsync()
+    {
+        var root = await ReadTunnelHealthAsync().ConfigureAwait(false);
+        return root is { } value && value.TryGetProperty("live", out var live) &&
+            live.ValueKind == JsonValueKind.True;
     }
 
     private async Task<bool> IsTunnelHealthyAsync()
     {
-        try
-        {
-            using var response = await _http.GetAsync(TunnelHealth).ConfigureAwait(false);
-            if (!response.IsSuccessStatusCode) return false;
-            using var stream = await response.Content.ReadAsStreamAsync().ConfigureAwait(false);
-            using var document = await JsonDocument.ParseAsync(stream).ConfigureAwait(false);
-            var root = document.RootElement;
-            if (!root.TryGetProperty("live", out var live) || live.ValueKind != JsonValueKind.True)
-                return false;
-            if (!root.TryGetProperty("components", out var components) ||
-                !components.TryGetProperty("control-plane", out var controlPlane) ||
-                !controlPlane.TryGetProperty("status", out var status))
-                return false;
-            return status.GetString() == "ok";
-        }
-        catch
-        {
-            return false;
-        }
+        var root = await ReadTunnelHealthAsync().ConfigureAwait(false);
+        return root is { } value && value.TryGetProperty("live", out var live) &&
+            live.ValueKind == JsonValueKind.True &&
+            value.TryGetProperty("components", out var components) &&
+            components.ValueKind == JsonValueKind.Object &&
+            components.TryGetProperty("control-plane", out var controlPlane) &&
+            controlPlane.ValueKind == JsonValueKind.Object &&
+            controlPlane.TryGetProperty("status", out var status) &&
+            status.ValueKind == JsonValueKind.String && status.GetString() == "ok";
     }
 
     private async Task<bool> WaitUntilHealthyAsync(Uri uri, int attempts)
