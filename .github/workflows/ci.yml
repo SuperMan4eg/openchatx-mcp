@@ -60,9 +60,12 @@ jobs:
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
-      - name: Install native test dependencies
-        run: brew install ripgrep
       - run: npm ci
+      - name: Use the locked macOS ripgrep binary
+        run: |
+          RG="$(node -p "require('@vscode/ripgrep').rgPath")"
+          "$RG" --version
+          dirname "$RG" >> "$GITHUB_PATH"
       - run: npm --prefix ui ci
       - run: npm run setup -- --config-only
       - name: Isolated test files

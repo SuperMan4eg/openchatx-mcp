@@ -5,6 +5,28 @@ import { MCP_CONFIG } from "../src/config.js"
 import { countTokens } from "../src/tokenizer.js"
 import { WebOpenError, WebPageOpener } from "../src/tools/web/web-open.js"
 
+test("web HTML parsing and Markdown conversion remain compatible with updated parsers", async () => {
+  const { parseHTML } = await import("linkedom")
+  const { NodeHtmlMarkdown } = await import("node-html-markdown")
+  const { document } = parseHTML(
+    "<html><body><nav>Navigation</nav><main><h1>Title &amp; text</h1>" +
+      '<p><strong>Important</strong> <a href="https://example.com/">Link</a></p>' +
+      '<ul><li>First</li><li>Second</li></ul><p aria-hidden="true">Hidden</p></main></body></html>'
+  )
+
+  for (const element of document.body.querySelectorAll('nav, [aria-hidden="true"]')) {
+    element.remove()
+  }
+
+  const markdown = NodeHtmlMarkdown.translate(document.documentElement.outerHTML)
+  assert.match(markdown, /# Title & text/u)
+  assert.match(markdown, /\*\*Important\*\*/u)
+  assert.match(markdown, /\[Link\]\(https:\/\/example\.com\/\)/u)
+  assert.match(markdown, /First/u)
+  assert.match(markdown, /Second/u)
+  assert.doesNotMatch(markdown, /Navigation|Hidden/u)
+})
+
 test("paginates fetched content without reopening the page", async () => {
   const expected = "🙂".repeat(1_500)
   let renders = 0
