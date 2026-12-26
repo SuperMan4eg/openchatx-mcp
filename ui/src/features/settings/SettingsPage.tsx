@@ -663,7 +663,7 @@ function RecoverySettingsPage({
               checked={recovery.desktop.closeToTray}
               onChange={(checked) =>
                 void updateRecoveryState({
-                  desktop: { ...recovery.desktop, closeToTray: checked },
+                  desktop: { closeToTray: checked },
                 }).then(setRecovery)
               }
             />
@@ -673,8 +673,22 @@ function RecoverySettingsPage({
               checked={recovery.desktop.startMinimized}
               onChange={(checked) =>
                 void updateRecoveryState({
-                  desktop: { ...recovery.desktop, startMinimized: checked },
+                  desktop: { startMinimized: checked },
                 }).then(setRecovery)
+              }
+            />
+            <ToggleSetting
+              title={t("settings.recovery.confirmTunnelRestart")}
+              hint={t("settings.recovery.confirmTunnelRestartHint")}
+              checked={recovery.desktop.confirmTunnelRestart}
+              onChange={(checked) =>
+                void updateRecoveryState({
+                  desktop: { confirmTunnelRestart: checked },
+                })
+                  .then(setRecovery)
+                  .catch((reason: unknown) =>
+                    setError(reason instanceof Error ? reason.message : String(reason))
+                  )
               }
             />
             <ToggleSetting

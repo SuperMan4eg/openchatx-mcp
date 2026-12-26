@@ -720,6 +720,9 @@ export const en = {
     "Keep the OpenChatX runtime running when the main window is closed.",
   "settings.recovery.startMinimized": "Start minimized",
   "settings.recovery.startMinimizedHint": "Launch directly into the tray / menu bar.",
+  "settings.recovery.confirmTunnelRestart": "Confirm tunnel restart",
+  "settings.recovery.confirmTunnelRestartHint":
+    "Ask before restarting only the tunnel. Error notifications remain unchanged.",
   "settings.recovery.safeMode": "Safe Mode",
   "settings.recovery.safeModeHint": "Loads only core OpenChatX capabilities. Applied immediately.",
   "settings.recovery.safeModeActiveHint": "Safe Mode is on; only core capabilities are loaded.",

@@ -726,6 +726,9 @@ export const vi = {
   "settings.recovery.closeToTrayHint": "Tiếp tục chạy OpenChatX Runtime khi đóng cửa sổ chính.",
   "settings.recovery.startMinimized": "Khởi động thu nhỏ",
   "settings.recovery.startMinimizedHint": "Khởi động ứng dụng vào khay hệ thống.",
+  "settings.recovery.confirmTunnelRestart": "Xác nhận khởi động lại tunnel",
+  "settings.recovery.confirmTunnelRestartHint":
+    "Hỏi trước khi chỉ khởi động lại tunnel. Thông báo lỗi không thay đổi.",
   "settings.recovery.safeMode": "Chế độ an toàn",
   "settings.recovery.safeModeHint":
     "Chỉ tải các khả năng cốt lõi của OpenChatX. Thay đổi có hiệu lực ngay.",

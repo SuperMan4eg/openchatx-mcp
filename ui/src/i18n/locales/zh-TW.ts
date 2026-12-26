@@ -683,6 +683,8 @@ export const zhTW: Messages = {
   "settings.recovery.closeToTrayHint": "關閉主視窗後仍讓 OpenChatX Runtime 在背景執行。",
   "settings.recovery.startMinimized": "啟動時最小化",
   "settings.recovery.startMinimizedHint": "啟動後直接進入系統列／選單列。",
+  "settings.recovery.confirmTunnelRestart": "確認重新啟動 Tunnel",
+  "settings.recovery.confirmTunnelRestartHint": "僅重新啟動 Tunnel 前要求確認，不影響錯誤通知。",
   "settings.recovery.safeMode": "安全模式",
   "settings.recovery.safeModeHint": "只載入 OpenChatX 核心 Capability，切換後立即生效。",
   "settings.recovery.safeModeActiveHint": "安全模式已啟用；目前只載入核心 Capability。",

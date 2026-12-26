@@ -712,6 +712,9 @@ export const ja: Messages = {
     "メインウィンドウを閉じても OpenChatX Runtime をバックグラウンドで実行します。",
   "settings.recovery.startMinimized": "最小化して起動",
   "settings.recovery.startMinimizedHint": "起動後すぐトレイ／メニューバーに入ります。",
+  "settings.recovery.confirmTunnelRestart": "トンネルの再起動を確認",
+  "settings.recovery.confirmTunnelRestartHint":
+    "トンネルのみを再起動する前に確認します。エラー通知は変更されません。",
   "settings.recovery.safeMode": "セーフモード",
   "settings.recovery.safeModeHint":
     "OpenChatX のコア Capability のみを読み込みます。切り替えはすぐに反映されます。",

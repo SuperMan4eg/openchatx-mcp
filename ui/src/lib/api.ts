@@ -266,7 +266,7 @@ export type RecoveryState = {
     phase: "idle" | "downloading" | "installing" | "health-check" | "completed" | "failed"
     progress: number
   }
-  desktop: { closeToTray: boolean; startMinimized: boolean }
+  desktop: { closeToTray: boolean; startMinimized: boolean; confirmTunnelRestart: boolean }
   crash: { consecutiveStartupFailures: number; lastCrashAt?: string; lastCrashSummary?: string }
 }
 
@@ -291,7 +291,9 @@ export async function fetchRecoveryState(): Promise<RecoveryState> {
 }
 
 export async function updateRecoveryState(
-  update: Partial<Pick<RecoveryState, "onboardingCompleted" | "update" | "desktop">>
+  update: Partial<Pick<RecoveryState, "onboardingCompleted" | "update">> & {
+    desktop?: Partial<RecoveryState["desktop"]>
+  }
 ): Promise<RecoveryState> {
   const response = await fetch("/ui/api/recovery/state", {
     method: "PATCH",

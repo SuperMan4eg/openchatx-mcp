@@ -111,6 +111,7 @@ final class RuntimeSupervisor: NSObject {
     struct DesktopPreferences {
         let closeToTray: Bool
         let startMinimized: Bool
+        let confirmTunnelRestart: Bool
         let notificationsEnabled: Bool
         let notifyTunnelDisconnected: Bool
     }
@@ -525,6 +526,7 @@ final class RuntimeSupervisor: NSObject {
             }
             let closeToTray = desktop["closeToTray"] as? Bool ?? true
             let startMinimized = desktop["startMinimized"] as? Bool ?? false
+            let confirmTunnelRestart = desktop["confirmTunnelRestart"] as? Bool ?? true
             let notifications = object["notifications"] as? [String: Any]
             let notificationsEnabled = notifications?["enabled"] as? Bool ?? true
             let notifyTunnelDisconnected = notifications?["tunnelDisconnected"] as? Bool ?? true
@@ -533,6 +535,7 @@ final class RuntimeSupervisor: NSObject {
                     DesktopPreferences(
                         closeToTray: closeToTray,
                         startMinimized: startMinimized,
+                        confirmTunnelRestart: confirmTunnelRestart,
                         notificationsEnabled: notificationsEnabled,
                         notifyTunnelDisconnected: notifyTunnelDisconnected
                     )
@@ -1151,6 +1154,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     private var statusItem: NSStatusItem?
     private var desktopPreferencesLoaded = false
     private var closeToTray = true
+    private var confirmTunnelRestart = true
     private var notificationsEnabled = true
     private var tunnelDisconnectedNotificationsEnabled = true
 
@@ -1245,6 +1249,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             let firstLoad = !self.desktopPreferencesLoaded
             self.desktopPreferencesLoaded = true
             self.closeToTray = preferences.closeToTray
+            self.confirmTunnelRestart = preferences.confirmTunnelRestart
             self.notificationsEnabled = preferences.notificationsEnabled
             self.tunnelDisconnectedNotificationsEnabled = preferences.notifyTunnelDisconnected
             if firstLoad, preferences.startMinimized {
@@ -1561,13 +1566,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
 
     @objc private func restartTunnel() {
         guard !terminationPending, !tunnelRestartInProgress else { return }
-        let alert = NSAlert()
-        alert.messageText = "Restart Tunnel"
-        alert.informativeText = "Restart only the tunnel? In-flight remote requests may be interrupted."
-        alert.alertStyle = .warning
-        alert.addButton(withTitle: "Restart Tunnel")
-        alert.addButton(withTitle: "Cancel")
-        guard alert.runModal() == .alertFirstButtonReturn, !terminationPending else { return }
+        if confirmTunnelRestart {
+            let alert = NSAlert()
+            alert.messageText = "Restart Tunnel"
+            alert.informativeText = "Restart only the tunnel? In-flight remote requests may be interrupted."
+            alert.alertStyle = .warning
+            alert.addButton(withTitle: "Restart Tunnel")
+            alert.addButton(withTitle: "Cancel")
+            guard alert.runModal() == .alertFirstButtonReturn, !terminationPending else { return }
+        }
         tunnelRestartInProgress = true
         moreToolbarItem?.menu = makeMoreMenu()
         supervisor.restartTunnel { [weak self] error in

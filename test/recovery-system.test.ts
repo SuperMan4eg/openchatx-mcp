@@ -1,10 +1,13 @@
 import assert from "node:assert/strict"
-import { mkdtemp } from "node:fs/promises"
+import { mkdtemp, rm } from "node:fs/promises"
+import { createServer } from "node:http"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import test from "node:test"
+import express from "express"
 
 import { MCP_CONFIG } from "../src/config.js"
+import { registerRecoveryRoutes } from "../src/recovery/dashboard-routes.js"
 import {
   loadOperationalState,
   migrateOperationalState,
@@ -23,6 +26,58 @@ test("operational state migrates legacy unversioned state to low-risk defaults",
   assert.equal(state.agentAccess.paused, false)
   assert.equal(state.notifications.enabled, true)
   assert.equal(state.notifications.approvalRequired, true)
+  assert.equal(state.desktop.confirmTunnelRestart, true)
+})
+
+test("tunnel restart confirmation defaults on and preserves explicit opt-out", () => {
+  const legacy = migrateOperationalState({ schemaVersion: 4, desktop: { closeToTray: false } })
+  assert.equal(legacy.desktop.confirmTunnelRestart, true)
+  const optedOut = migrateOperationalState({
+    ...legacy,
+    desktop: { ...legacy.desktop, confirmTunnelRestart: false },
+  })
+  assert.equal(optedOut.desktop.confirmTunnelRestart, false)
+  assert.equal(optedOut.desktop.closeToTray, false)
+  assert.equal(optedOut.notifications.tunnelDisconnected, true)
+})
+
+test("recovery settings API persists tunnel restart confirmation independently", async (t) => {
+  const tmp = await mkdtemp(join(tmpdir(), "openchatx-tunnel-confirm-"))
+  const originalStateDir = MCP_CONFIG.stateDir
+  MCP_CONFIG.stateDir = tmp
+  const app = express()
+  app.use(express.json())
+  const router = express.Router()
+  registerRecoveryRoutes(router)
+  app.use(router)
+  const server = createServer(app)
+  t.after(async () => {
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+    MCP_CONFIG.stateDir = originalStateDir
+    await rm(tmp, { recursive: true, force: true })
+  })
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve))
+  const address = server.address()
+  assert.ok(address && typeof address === "object")
+  const url = `http://127.0.0.1:${address.port}/api/recovery/state`
+  const patch = async (value: unknown) => {
+    const response = await fetch(url, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ desktop: { confirmTunnelRestart: value } }),
+    })
+    assert.equal(response.status, 200)
+  }
+  assert.equal((await loadOperationalState()).desktop.confirmTunnelRestart, true)
+  await patch(false)
+  const saved = await loadOperationalState()
+  assert.equal(saved.desktop.confirmTunnelRestart, false)
+  assert.equal(saved.notifications.tunnelDisconnected, true)
+  assert.equal(saved.desktop.closeToTray, true)
+  await patch("true")
+  assert.equal((await loadOperationalState()).desktop.confirmTunnelRestart, false)
+  await patch(true)
+  assert.equal((await loadOperationalState()).desktop.confirmTunnelRestart, true)
 })
 
 test("operational state preserves legacy full access trust mode during migration", () => {

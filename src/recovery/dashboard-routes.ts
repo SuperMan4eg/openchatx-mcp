@@ -26,6 +26,8 @@ export function registerRecoveryRoutes(
         state.desktop.closeToTray = req.body.desktop.closeToTray
       if (typeof req.body?.desktop?.startMinimized === "boolean")
         state.desktop.startMinimized = req.body.desktop.startMinimized
+      if (typeof req.body?.desktop?.confirmTunnelRestart === "boolean")
+        state.desktop.confirmTunnelRestart = req.body.desktop.confirmTunnelRestart
     })
     res.json(next)
   })

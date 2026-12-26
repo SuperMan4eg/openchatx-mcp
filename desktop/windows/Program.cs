@@ -54,6 +54,7 @@ internal sealed class MainForm : Form
     private bool _allowClose;
     private bool _desktopPreferencesLoaded;
     private bool _closeToTray = true;
+    private bool _confirmTunnelRestart = true;
     private bool _notificationsEnabled = true;
     private bool _notifyTunnelDisconnected = true;
 
@@ -401,6 +402,7 @@ internal sealed class MainForm : Form
         var firstLoad = !_desktopPreferencesLoaded;
         _desktopPreferencesLoaded = true;
         _closeToTray = resolved.CloseToTray;
+        _confirmTunnelRestart = resolved.ConfirmTunnelRestart;
         _notificationsEnabled = resolved.NotificationsEnabled;
         _notifyTunnelDisconnected = resolved.NotifyTunnelDisconnected;
         if (firstLoad && resolved.StartMinimized) HideToTray();
@@ -541,10 +543,13 @@ internal sealed class MainForm : Form
         };
         restartTunnel.Click += async (_, _) =>
         {
-            var choice = MessageBox.Show(this,
-                DesktopLocalization.T("Restart only the tunnel? In-flight remote requests may be interrupted."),
-                DesktopLocalization.T("Restart Tunnel"), MessageBoxButtons.OKCancel, MessageBoxIcon.Warning);
-            if (choice != DialogResult.OK) return;
+            if (_confirmTunnelRestart)
+            {
+                var choice = MessageBox.Show(this,
+                    DesktopLocalization.T("Restart only the tunnel? In-flight remote requests may be interrupted."),
+                    DesktopLocalization.T("Restart Tunnel"), MessageBoxButtons.OKCancel, MessageBoxIcon.Warning);
+                if (choice != DialogResult.OK) return;
+            }
             _toolbar.Enabled = false;
             try
             {
@@ -675,6 +680,7 @@ internal readonly record struct RuntimeSnapshot(bool Backend, bool Tunnel, bool 
 internal readonly record struct DesktopPreferences(
     bool CloseToTray,
     bool StartMinimized,
+    bool ConfirmTunnelRestart,
     bool NotificationsEnabled,
     bool NotifyTunnelDisconnected
 );
@@ -812,6 +818,8 @@ internal sealed class RuntimeSupervisor
             var startMinimized =
                 desktop.TryGetProperty("startMinimized", out var startValue) &&
                 startValue.ValueKind == JsonValueKind.True;
+            var confirmTunnelRestart = !desktop.TryGetProperty("confirmTunnelRestart", out var confirmValue) ||
+                                       confirmValue.ValueKind != JsonValueKind.False;
             var notificationsEnabled = true;
             var notifyTunnelDisconnected = true;
             if (document.RootElement.TryGetProperty("notifications", out var notifications))
@@ -826,6 +834,7 @@ internal sealed class RuntimeSupervisor
             return new DesktopPreferences(
                 closeToTray,
                 startMinimized,
+                confirmTunnelRestart,
                 notificationsEnabled,
                 notifyTunnelDisconnected
             );

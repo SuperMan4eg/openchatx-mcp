@@ -688,6 +688,9 @@ export const ru = {
     "Продолжать работу среды выполнения OpenChatX после закрытия главного окна.",
   "settings.recovery.startMinimized": "Запускать свёрнутым",
   "settings.recovery.startMinimizedHint": "Запускать сразу в трее / строке меню.",
+  "settings.recovery.confirmTunnelRestart": "Подтверждать перезапуск туннеля",
+  "settings.recovery.confirmTunnelRestartHint":
+    "Запрашивать подтверждение перед перезапуском только туннеля. Сообщения об ошибках не отключаются.",
   "settings.recovery.safeMode": "Безопасный режим",
   "settings.recovery.safeModeHint":
     "Загружаются только основные возможности OpenChatX. Переключение применяется сразу.",

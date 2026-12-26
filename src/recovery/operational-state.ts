@@ -48,8 +48,9 @@ const stateSchema = z.object({
     .object({
       closeToTray: z.boolean().default(true),
       startMinimized: z.boolean().default(false),
+      confirmTunnelRestart: z.boolean().default(true),
     })
-    .default({ closeToTray: true, startMinimized: false }),
+    .default({ closeToTray: true, startMinimized: false, confirmTunnelRestart: true }),
   notifications: z
     .object({
       enabled: z.boolean().default(true),
